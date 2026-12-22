@@ -1,0 +1,120 @@
+"""Optional TUI integration check (Unix, Python 3, pexpect). No live model or API key."""
+import json
+import os
+from pathlib import Path
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from tempfile import TemporaryDirectory
+
+import pexpect
+
+ROOT = Path(__file__).resolve().parents[1]
+SUGGESTION = '给解析函数补上单元测试，覆盖空字符串。'
+REPLY = '我已添加解析函数，尚未添加单元测试。'
+
+
+class Mock(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.requests.append(body)
+        n = len(self.server.requests)
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        # Split the marker across frames long enough for Pi to render each partial update.
+        parts = [REPLY + str(n)]
+        if n not in (3, 4):
+            parts += ['\n<!', '--pi-ne', 'xt:', SUGGESTION, '-->']
+        for chunk in parts + [None]:
+            delta = {'content': chunk} if chunk else {}
+            if chunk == parts[0]:
+                delta['role'] = 'assistant'
+            event = {'id': f'chatcmpl-{n}', 'object': 'chat.completion.chunk',
+                     'model': 'local-test', 'created': int(time.time()),
+                     'choices': [{'index': 0, 'delta': delta, 'finish_reason': None if chunk else 'stop'}]}
+            self.wfile.write(('data: ' + json.dumps(event) + '\n\n').encode())
+            time.sleep(0.08)
+        self.wfile.write(b'data: [DONE]\n\n')
+
+
+def check(mode):
+    with TemporaryDirectory() as directory, ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
+        server.requests = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        agent = Path(directory)
+        (agent / 'pi-next-prompt.ts').write_bytes((ROOT / 'pi-next-prompt.ts').read_bytes())
+        config = {'providers': {'mock': {'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
+                  'api': 'openai-completions', 'apiKey': 'demo', 'models': [{'id': 'local-test'}]}}}
+        (agent / 'models.json').write_text(json.dumps(config))
+        env = dict(os.environ, PI_CODING_AGENT_DIR=directory, PI_OFFLINE='1',
+                   TERM='xterm-256color', HOME=directory, PI_CODING_AGENT_SESSION_DIR=str(agent / 'sessions'))
+        args = ['--no-approve', '--no-extensions', '--no-tools', '--no-skills', '--no-mcp',
+                '--tui-mode', mode, '--model', 'mock/local-test', '-e', './pi-next-prompt.ts']
+        proc = pexpect.spawn(str(ROOT / 'node_modules/.bin/pi'), args, encoding='utf-8', timeout=8,
+                             env=env, dimensions=(33, 90), cwd=directory)
+
+        def submit(text):
+            proc.send(text)
+            time.sleep(0.16)
+            proc.send('\r')
+
+        try:
+            proc.expect_exact('pi-next-prompt.ts')
+            time.sleep(0.4)
+            submit('请添加解析函数')
+            proc.expect_exact('[Tab]')
+            assert REPLY + '1' in proc.before and proc.before.count(SUGGESTION) == 1, proc.before
+            assert '<!' not in proc.before and 'pi-ne' not in proc.before, proc.before
+            assert len(server.requests) == 1
+            proc.send('\t')
+            proc.expect_exact(SUGGESTION)
+            time.sleep(0.2)
+            assert len(server.requests) == 1
+            proc.send('\r')
+            proc.expect_exact('[Tab]')
+            assert len(server.requests) == 2
+            assert SUGGESTION in str(server.requests[1]['messages'][-1])
+            proc.send('\033')
+            time.sleep(0.2)
+            submit('这次没有下一句')
+            proc.expect_exact(REPLY + '3')
+            time.sleep(0.45)
+            assert len(server.requests) == 3
+            submit('/predict off')
+            proc.expect_exact('本次会话已关闭下一句预测')
+            assert '[Tab]' not in proc.before
+            submit('关闭后试一下')
+            proc.expect_exact(REPLY + '4')
+            time.sleep(0.45)
+            submit('/predict on')
+            proc.expect_exact('下一句预测已开启')
+            submit('再试一次')
+            proc.expect_exact('[Tab]')
+            time.sleep(0.35)
+            assert len(server.requests) == 5
+            for i, request in enumerate(server.requests, 1):
+                messages = request['messages']
+                system = [m for m in messages if m['role'] in ('developer', 'system')]
+                history = [m for m in messages if m['role'] == 'assistant']
+                assert ('<!--pi-next:' in str(system)) == (i != 4), i
+                assert '<!--pi-next:' not in str(history) and SUGGESTION not in str(history)
+                assert len(history) == i - 1
+            files = list((agent / 'sessions').rglob('*.jsonl'))
+            assert len(files) == 1, files
+            entries = [json.loads(line) for line in files[0].read_text().splitlines()]
+            replies = [e['message'] for e in entries if e.get('message', {}).get('role') == 'assistant']
+            assert [m['content'][0]['text'] for m in replies] == [REPLY + str(i) for i in range(1, 6)]
+            assert '<!--pi-next:' not in str(replies) and SUGGESTION not in str(replies)
+            print(mode, 'OK: 5 prompts, 5 requests, 5 clean assistant messages')
+        finally:
+            proc.close(force=True)
+            server.shutdown()
+
+
+if __name__ == '__main__':
+    check('regular')
+    check('fullscreen')

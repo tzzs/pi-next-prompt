@@ -1,0 +1,41 @@
+{
+  "name": "pi-next-prompt",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Suggest the next user prompt in the Pi terminal using the current reply, without an extra model request.",
+  "type": "module",
+  "pi": {
+    "extensions": [
+      "./pi-next-prompt.ts"
+    ]
+  },
+  "scripts": {
+    "check": "tsc --noEmit --strict --skipLibCheck --target es2023 --module nodenext --types node pi-next-prompt.ts",
+    "test": "node --test test/*.test.mjs",
+    "test:terminal": "python3 test/terminal.py"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
+    "@types/node": "24.19.5",
+    "typescript": "7.1.2"
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-coding-agent",
+    "prompt-suggestions"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tzzs/pi-next-prompt.git"
+  },
+  "files": [
+    "pi-next-prompt.ts",
+    "CHANGELOG.md"
+  ],
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
