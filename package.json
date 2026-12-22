@@ -2,6 +2,7 @@
   "name": "pi-next-prompt",
   "version": "0.2.0",
   "private": true,
+  "license": "MIT",
   "description": "Suggest the next user prompt in the Pi terminal using the current reply, without an extra model request.",
   "type": "module",
   "pi": {
@@ -32,7 +33,9 @@
   },
   "files": [
     "pi-next-prompt.ts",
-    "CHANGELOG.md"
+    "CHANGELOG.md",
+    "README.zh-CN.md",
+    "assets/demo.gif"
   ],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
