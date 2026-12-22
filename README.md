@@ -22,7 +22,9 @@ Run the install command above, then start Pi or run `/reload` in an existing ses
 | **Esc** or typing | Dismiss the suggestion. |
 | **Enter** | Send only the text in your draft. Gray text is never submitted automatically. |
 | `/predict` | Check whether suggestions are enabled and see the last result. |
-| `/predict off` · `/predict on` | Disable or enable suggestions for this session. Reloading the extension turns them back on. |
+| `/predict test` | Show a local preview in an empty editor. No model request. |
+| `/predict strong` | Add a formatting reminder to the current model's input on subsequent turns. |
+| `/predict on` · `/predict off` | Return to standard mode or disable predictions. Reloading resets to standard mode. |
 
 Tested with Pi 1.11.0 in regular and fullscreen terminal modes. Print and RPC modes are unaffected. Pi supplies the runtime dependencies. Use your existing chat model.
 
@@ -37,24 +39,28 @@ Tested with Pi 1.11.0 in regular and fullscreen terminal modes. Print and RPC mo
 
 You can also download [pi-next-prompt.ts](./pi-next-prompt.ts) and run `pi -e ./pi-next-prompt.ts`, or place it in `~/.pi/agent/extensions/` for automatic loading. To install a local checkout, run `pi install ./pi-next-prompt` from its parent directory. Pi uses that directory in place.
 
-When switching to the Git package, move any older single-file copy out of `~/.pi/agent/extensions/` or `.pi/extensions/` to avoid loading the extension twice. Version 0.2.0 ignores the old `PI_PREDICT_MODEL` setting.
+When switching to the Git package, move any older single-file copy out of `~/.pi/agent/extensions/` or `.pi/extensions/` to avoid loading the extension twice. Versions 0.2.0 and later ignore the old `PI_PREDICT_MODEL` setting.
 
 ## How it works
 
-The extension adds a short instruction to the system prompt. When a follow-up seems likely, the model can append one line to its answer.
+In standard mode the extension adds a short system instruction asking the model to end each conversational answer with a prediction. For example, the raw answer might look like this.
 
 ```text
 DictReader uses the first row as column names.
 <!--pi-next:Show me how to keep it.-->
 ```
 
-Pi Next Prompt hides the marker during streaming and removes a recognized final line before Pi saves the assistant message. Once tools, retries, and queued messages have finished, the extension displays the suggestion in the empty, focused editor. If the model omits it, the editor stays empty.
+Pi Next Prompt hides the marker during streaming and removes the recognized comment before Pi saves the assistant message. Once tools, retries, and queued messages have finished, the extension displays the suggestion in the empty, focused editor. If the model omits it, the editor stays empty.
 
-**Cost and privacy.** The instruction and optional suggestion use tokens in the existing request. Pi can still make requests for its own tools and retries. This extension never sends drafts to a prediction service. The model provider and other extensions that read the raw response stream can see the original output. Review suggestions before sending them.
+**Strong mode is optional.** If the model often skips predictions, run `/predict strong` before your next question. The extension adds a formatting reminder to a copy of the latest user message in the outgoing request. Your saved message stays unchanged. This can affect the answer and prompt caching. Use `/predict on` to return to the system instruction alone.
+
+**Cost and privacy.** The instruction, optional reminder and suggestion use tokens in the existing request. Pi can still make requests for its own tools and retries. This extension never sends drafts to a prediction service. The model provider and other extensions that read the raw response stream can see the original output. Review suggestions before sending them.
 
 ## Troubleshooting
 
-- **No suggestion?** Run `/predict`. Suggestions are optional. An existing draft, an open completion menu, a narrow terminal, or an interrupted reply can prevent display. The extension also filters long suggestions, command prefixes, control characters, and some common secret patterns.
+- **Empty editor?** Run `/predict test`. If you see a gray preview with `[Tab]`, press Esc, ask a question and run `/predict` after the reply. If the test command is missing, update the package and run `/reload`.
+- **Missing marker (`未收到预测标记`)?** Try `/predict strong`. Models can still omit the prediction. The extension never retries to get one.
+- **Filtered suggestion (`建议被过滤`)?** Placeholders, command prefixes, control characters, some common secret patterns and suggestions over 80 characters are rejected. An existing draft, an open completion menu, a narrow terminal or an interrupted reply can also prevent display.
 - **Seeing a marker in the answer?** Models can deviate from the expected format. For exact JSON, code, or verbatim output, use `/predict off` before sending your request.
 - **Using another custom editor?** Pi Next Prompt skips setup if another extension already owns the editor. An editor loaded later may replace it. Older Pi versions may lack the required hooks.
 

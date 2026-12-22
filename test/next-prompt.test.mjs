@@ -146,7 +146,7 @@ test("no tag, inline examples and fenced examples keep the original answer verba
 test("suppress unsafe, incomplete, long and skipped suggestions without another request", () => {
   const h = setup();
   for (const footer of ["!echo hello", "/exit", "@path", "用户：继续", "a\x1b[0m", "a\u202Eb",
-    "SKIP", "TEXT", "密码：example", "a".repeat(81), ""].map(tag).concat(["<!--pi-next:half"])) {
+    "SKIP", "TEXT", "我的追问", "my follow-up question", "密码：example", "a".repeat(81), ""].map(tag).concat(["<!--pi-next:half"])) {
     const clean = h.reply(assistant(answer + "\n" + footer));
     assert.equal(clean.content[0].text, answer);
     assert.equal(h.visible(), false);
@@ -242,4 +242,113 @@ test("off disables prompt injection and editing, including when changed during a
   assert.ok(h.visible());
   await h.command("off");
   assert.equal(h.visible(), false);
+});
+
+test("model variations at the start or after punctuation work in the stream and in history", () => {
+  for (const text of [
+    answer + tag(suggestion),
+    answer + "   <!-- PI-NEXT ：" + suggestion + "-->",
+    answer + "\r\n<!-- Pi-Next : " + suggestion + " -->",
+    tag(suggestion) + "\n" + answer,
+  ]) {
+    const h = setup();
+    h.begin();
+    assert.equal(h.stream(text), answer);
+    assert.deepEqual(h.finish(assistant(text)), assistant(answer));
+    h.settle();
+    assert.ok(h.visible());
+    h.editor.handleInput("\t");
+    assert.equal(h.editor.getText(), suggestion);
+  }
+  const h = setup();
+  h.begin();
+  const fence = "```html\n" + tagged;
+  assert.equal(h.stream(fence), fence);
+  const original = assistant(fence);
+  assert.equal(h.finish(original), original);
+  assert.equal(h.begin({ prompt: "<!-- PI-NEXT ：example-->" }), undefined);
+});
+
+test("local preview never submits, changes the last result or replaces a draft", async () => {
+  const h = setup();
+  h.reply(assistant(answer));
+  await h.command("test");
+  assert.ok(h.visible());
+  assert.equal(h.editor.getText(), "");
+  h.editor.handleInput("\x1b");
+  assert.equal(h.visible(), false);
+  await h.command("");
+  assert.match(h.notifications.at(-1), /未收到预测标记/);
+  await h.command("test");
+  assert.ok(h.visible());
+  h.editor.handleInput("\t");
+  assert.match(h.editor.getText(), /本地预览/);
+  assert.deepEqual(h.submissions, []);
+  h.editor.setText("自己的草稿");
+  await h.command("test");
+  assert.equal(h.visible(), false);
+  assert.equal(h.editor.getText(), "自己的草稿");
+  h.editor.setText("");
+  await h.command("off");
+  await h.command("test");
+  assert.equal(h.visible(), false);
+});
+
+test("status distinguishes missing, filtered and incomplete metadata from editor state", async () => {
+  const h = setup();
+  for (const [raw, result] of [
+    [answer, /未收到预测标记/],
+    [tag("TEXT") + "\n" + answer, /建议被过滤/],
+    [answer + "\n" + tag("..."), /建议被过滤/],
+    [answer + "\n<!--pi-next:abc", /预测标记不完整/],
+    [tagged, /已生成建议/],
+  ]) {
+    assert.deepEqual(h.reply(assistant(raw)), assistant(answer));
+    await h.command("");
+    assert.match(h.notifications.at(-1), result);
+    assert.ok(!h.notifications.at(-1).includes(suggestion));
+  }
+  h.editor.setText("draft");
+  h.reply();
+  await h.command("");
+  assert.match(h.notifications.at(-1), /输入框已占用/);
+});
+
+test("strong mode only appends a temporary hint to the latest eligible user turn", async () => {
+  const h = setup();
+  const user = { role: "user", content: [{ type: "text", text: "怎么写测试？" }] };
+  const messages = [assistant(answer), user];
+  const backup = structuredClone(messages);
+  const send = (list = messages) => h.emit("context", { messages: list })?.messages;
+  h.begin();
+  assert.equal(send(), undefined);
+  await h.command("strong");
+  h.begin();
+  const changed = send();
+  assert.deepEqual(messages, backup);
+  assert.equal(changed[0], messages[0]);
+  assert.deepEqual(changed[1].content.slice(0, -1), user.content);
+  assert.match(changed[1].content.at(-1).text, /<!--pi-next:/);
+  assert.equal(send(changed), undefined);
+  assert.equal(send([...messages, { role: "toolResult", content: [] }]), undefined);
+  assert.equal(send([{ role: "user", content: "password=example" }]), undefined);
+  const en = send([{ role: "user", content: "Why?" }]);
+  assert.match(en[0].content.at(-1).text, /<!--pi-next:/);
+  h.settle();
+  assert.equal(send(), undefined);
+  h.begin({ prompt: "密码：example" });
+  assert.equal(send(), undefined);
+  await h.command("on");
+  h.begin();
+  assert.equal(send(), undefined);
+});
+
+
+test("an answer wrapped entirely in the marker stays readable and is never offered as a draft", async () => {
+  const h = setup();
+  const raw = "DictReader uses the first line as a header. Pass fieldnames to supply the column names yourself.";
+  assert.deepEqual(h.reply(assistant(tag(raw))), assistant(raw));
+  assert.equal(h.visible(), false);
+  await h.command("");
+  assert.match(h.notifications.at(-1), /保留为正文/);
 });

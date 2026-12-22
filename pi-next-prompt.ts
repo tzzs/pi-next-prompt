@@ -2,37 +2,59 @@ import { CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent
 import { CURSOR_MARKER, matchesKey, renderFakeCursor, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
 const MARKER = "<!--pi-next:";
-const INSTRUCTION = `Answer normally. Only after a final answer, when a clear follow-up is likely, append one separate last line:
-${MARKER}TEXT-->
-Replace TEXT with a short message the USER is likely to type next, in their language and style (max 80 characters).
-Omit this line for tool calls, strict output formats, completed tasks or uncertainty. Never suggest commands, secrets, consent or decisions.`;
+const HEADER = /<!--[ \t]*pi-next[ \t]*[:：]/i;
+const INSTRUCTION = `Answer normally. After each conversational answer append one final line in the format ${MARKER}...--> with a predicted USER follow-up in their language, at most 80 characters. No secrets, decisions, consent or commands. Omit for tool calls and strict-format requests.`;
+
+function reminder(prompt: string) {
+  return /\p{Script=Han}/u.test(prompt)
+    ? `\n\n[Pi 输入框] 回答后，请预测我的下一句追问，放在最后一行。严格遵守以下格式：\n你的回答\n${MARKER}我的追问-->`
+    : `\n\n[Pi input hint] Write two parts in this format:\nYour normal answer\n${MARKER}my follow-up question-->\nReplace "my follow-up question" with a short, specific question I could ask next.`;
+}
 
 const SENSITIVE = /-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S+|(?:api[_-]?key|password|access[_-]?token|密钥|密码)["']?\s*[:=：]\s*\S/i;
 
 function candidate(raw: string): string {
   const text = raw.trim().replace(/^(?:"(.*)"|“(.*)”)$/u, "$1$2").trim();
-  if (!text || text === "TEXT" || [...text].length > 80 || SENSITIVE.test(text)) return "";
+  if (!text || /^(?:TEXT|\.\.\.|…|my follow-up question|我的追问)$/i.test(text) ||
+      [...text].length > 80 || SENSITIVE.test(text)) return "";
   // Model output is untrusted, including terminal escapes and bidi overrides.
   if (/[\p{Cc}\p{Zl}\p{Zp}\u200b\u202a-\u202e\u2066-\u2069\ufeff]/u.test(text)) return "";
   if (/^(?:SKIP\b|NONE\b|[!/@`]|(?:user|assistant|用户|助手|建议)\s*[:：])/i.test(text)) return "";
   return text;
 }
 
-// Reserve only a standalone final line. Do not rewrite examples in the body.
+// Some models put the comment right after the final punctuation, or on the
+// first line. Preserve ordinary inline comments, indented code and fenced examples.
 function splitFooter(text: string, streaming: boolean) {
+  if (!text.includes("<")) return;
+  const first = text.match(/^ {0,3}<!--[ \t]*pi-next[ \t]*[:：]([^\r\n]*?)-->[ \t]*\r?\n(?=\s*\S)/i);
+  if (first) return { body: text.slice(first[0].length), raw: first[1] };
+
   const end = text.trimEnd();
-  const start = end.lastIndexOf("\n") + 1;
-  const line = end.slice(start).replace(/^ {0,3}/, "");
-  if (!line.startsWith("<")) return;
-  const markers = [MARKER, "<!-- pi-next:"];
-  const prefix = markers.find(tag => line.startsWith(tag));
-  // Tokens may split even the opening delimiter. Hide possible prefixes only while streaming.
-  if (!prefix && !(streaming && markers.some(tag => tag.startsWith(line)))) return;
+  const lineStart = end.lastIndexOf("\n") + 1;
+  const line = end.slice(lineStart);
+  const match = HEADER.exec(line);
+  const pos = match?.index ?? line.lastIndexOf("<");
+  if (pos < 0) return;
+  const token = line.slice(pos);
+  // Hide possible prefixes only while the opening delimiter is still streaming.
+  if (!match && !(streaming && MARKER.startsWith(token.replace(/[ \t]/g, "").toLowerCase()))) return;
+  const prefix = line.slice(0, pos);
+  const standalone = /^ {0,3}$/.test(prefix);
+  if (!standalone && !/[。！？.!?][ \t]*$/.test(prefix)) return;
+  const start = standalone ? lineStart : lineStart + prefix.trimEnd().length;
   const body = text.slice(0, start).replace(/\r?\n$/, "");
-  const raw = prefix ? line.slice(prefix.length) : "";
-  const close = raw.indexOf("-->");
-  if (close >= 0 && close + 3 !== raw.length) return;
-  return { body, suggestion: !streaming && close >= 0 ? candidate(raw.slice(0, close)) : "" };
+  if (body.includes("```") || body.includes("~~~")) {
+    let fence = "";
+    for (const match of body.matchAll(/^ {0,3}(`{3,}|~{3,})(.*)$/gm)) {
+      if (!fence) fence = match[1];
+      else if (match[1].startsWith(fence) && !match[2].trim()) fence = "";
+    }
+    if (fence) return;
+  }
+  const close = token.indexOf("-->");
+  if (close >= 0 && close + 3 !== token.length) return;
+  return { body, raw: match && close >= 0 ? token.slice(match[0].length, close) : undefined };
 }
 
 class NextPromptEditor extends CustomEditor {
@@ -104,6 +126,7 @@ class NextPromptEditor extends CustomEditor {
 export default function nextPrompt(pi: ExtensionAPI) {
   let editor: NextPromptEditor | undefined;
   let enabled = true;
+  let strong = false;
   let status = "等待下一轮回复";
   let active = false;
   let pending = "";
@@ -135,17 +158,29 @@ export default function nextPrompt(pi: ExtensionAPI) {
   });
 
   pi.registerCommand("predict", {
-    description: "下一句预测状态及开关  /predict [on|off]",
+    description: "下一句预测  /predict [test|strong|on|off]",
     handler: async (args, ctx) => {
       const mode = args.trim();
       if (!editor) return ctx.ui.notify("预测需要 Pi 终端的默认编辑器。", "warning");
-      if (mode && mode !== "on" && mode !== "off") return ctx.ui.notify("用法  /predict [on|off]", "warning");
+      if (mode === "test") {
+        if (!enabled) return ctx.ui.notify("请先用 /predict on 开启预测。", "warning");
+        if (active || !ctx.isIdle() || ctx.hasPendingMessages() || !editor.available()) {
+          return ctx.ui.notify("请等回复结束，清空输入框后重试。", "warning");
+        }
+        editor.show("本地预览，按 Tab 填入，按 Esc 取消。");
+        return;
+      }
       if (mode) {
-        enabled = mode === "on";
+        if (!["on", "strong", "off"].includes(mode)) {
+          return ctx.ui.notify("用法  /predict [test|strong|on|off]", "warning");
+        }
+        enabled = mode !== "off";
+        strong = mode === "strong";
         clear();
         status = "等待下一轮回复";
       }
-      ctx.ui.notify(enabled ? `下一句预测已开启 · 随回复生成 · ${status}` : "本次会话已关闭下一句预测。", "info");
+      const label = strong ? "增强模式" : "随回复生成";
+      ctx.ui.notify(enabled ? `下一句预测已开启 · ${label} · ${status}` : "本次会话已关闭下一句预测。", "info");
     },
   });
 
@@ -154,13 +189,30 @@ export default function nextPrompt(pi: ExtensionAPI) {
     clear();
     // Leave requests about the marker itself alone, including requests to print it verbatim.
     active = enabled && !!editor && event.messageType === "user" &&
-      !SENSITIVE.test(event.prompt) && !/<!-- ?pi-next:/.test(event.prompt);
-    if (!active) return;
+      !SENSITIVE.test(event.prompt) && !HEADER.test(event.prompt);
+    if (!active) {
+      status = "上轮输入跳过预测";
+      return;
+    }
+    status = "等待模型回复";
+
     const options = event.systemPromptOptions;
     if (options.forceSystemPrompt !== undefined) {
       return { systemPrompt: event.systemPrompt + "\n\n" + INSTRUCTION };
     }
     options.sections.pi_next_prompt = INSTRUCTION;
+  });
+
+  // Opt-in only. Add the hint to a copy for this request, never to the saved user message.
+  pi.on("context", ({ messages }) => {
+    if (!active || !enabled || !strong) return;
+    const last = messages.at(-1);
+    if (last?.role !== "user") return;
+    const content = typeof last.content === "string" ? [{ type: "text" as const, text: last.content }] : last.content;
+    const prompt = content.map(b => b.type === "text" ? b.text : "").join("\n");
+    if (!prompt.trim() || SENSITIVE.test(prompt) || HEADER.test(prompt)) return;
+    const hint = { type: "text" as const, text: reminder(prompt) };
+    return { messages: [...messages.slice(0, -1), { ...last, content: [...content, hint] }] };
   });
 
   pi.registerMarkdownTransformer((text, { isStreaming }) => {
@@ -174,21 +226,34 @@ export default function nextPrompt(pi: ExtensionAPI) {
     if (message.role === "user" || message.role === "toolResult") pending = "";
     if (message.role !== "assistant") return;
     pending = "";
+    const complete = message.stopReason === "stop" && !message.content.some(b => b.type === "toolCall");
+    status = complete ? "上轮没有正文" : "上轮回复未正常结束";
     const blocks = message.content;
     const index = blocks.findLastIndex(b => b.type === "text" && b.text.trim().length > 0);
     const block = blocks[index];
     if (block?.type !== "text") return;
     const footer = splitFooter(block.text, false);
-    if (!footer) return;
+    if (!footer) {
+      if (complete) status = strong ? "未收到预测标记" : "未收到预测标记，可试 /predict strong";
+      return;
+    }
 
     const content = blocks.slice();
-    if (footer.body) content[index] = { ...block, text: footer.body };
-    else content.splice(index, 1);
-
-    if (enabled && message.stopReason === "stop" && !content.some(b => b.type === "toolCall") &&
-        content.some(b => b.type === "text" && b.text.trim())) {
-      pending = footer.suggestion;
+    let body = footer.body;
+    const hasBody = !!body.trim() || blocks.some((b, i) => i !== index && b.type === "text" && b.text.trim());
+    if (complete && !hasBody && footer.raw?.trim()) {
+      // Some models wrap the entire answer. Never discard it or offer it as user input.
+      status = "模型只返回了预测标记，内容已保留为正文";
+      body = footer.raw.trim();
+    } else if (enabled && complete && hasBody) {
+      if (footer.raw === undefined) status = "上轮预测标记不完整";
+      else {
+        pending = candidate(footer.raw);
+        status = pending ? "上轮已生成建议" : "上轮建议被过滤";
+      }
     }
+    if (body) content[index] = { ...block, text: body };
+    else content.splice(index, 1);
     return { message: { ...message, content } };
   });
 
@@ -198,11 +263,13 @@ export default function nextPrompt(pi: ExtensionAPI) {
     pending = "";
     active = false;
     if (!enabled || !editor) return;
-    if (event.aborted || !editor.available() || !ctx.isIdle() || ctx.hasPendingMessages()) {
-      status = "上轮跳过预测";
+    if (event.aborted) {
+      status = "上轮已中止";
       return;
     }
-    status = text ? "上次已生成建议" : "上轮没有合适的建议";
-    if (text) editor.show(text);
+    if (!text) return;
+    if (!ctx.isIdle() || ctx.hasPendingMessages()) status = "会话繁忙或有排队消息";
+    else if (!editor.available()) status = "输入框已占用或未聚焦";
+    else editor.show(text);
   });
 }

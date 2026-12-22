@@ -65,6 +65,11 @@ def check(mode):
         try:
             proc.expect_exact('pi-next-prompt.ts')
             time.sleep(0.4)
+            submit('/predict test')
+            proc.expect_exact('[Tab]')
+            assert '本地预览' in proc.before and not server.requests
+            proc.send('\033')
+            time.sleep(0.25)
             submit('请添加解析函数')
             proc.expect_exact('[Tab]')
             assert REPLY + '1' in proc.before and proc.before.count(SUGGESTION) == 1, proc.before
@@ -84,6 +89,9 @@ def check(mode):
             proc.expect_exact(REPLY + '3')
             time.sleep(0.45)
             assert len(server.requests) == 3
+            submit('/predict')
+            proc.expect_exact('未收到预测标记')
+            assert '[Tab]' not in proc.before
             submit('/predict off')
             proc.expect_exact('本次会话已关闭下一句预测')
             assert '[Tab]' not in proc.before
@@ -92,6 +100,8 @@ def check(mode):
             time.sleep(0.45)
             submit('/predict on')
             proc.expect_exact('下一句预测已开启')
+            submit('/predict strong')
+            proc.expect_exact('增强模式')
             submit('再试一次')
             proc.expect_exact('[Tab]')
             time.sleep(0.35)
@@ -102,10 +112,13 @@ def check(mode):
                 history = [m for m in messages if m['role'] == 'assistant']
                 assert ('<!--pi-next:' in str(system)) == (i != 4), i
                 assert '<!--pi-next:' not in str(history) and SUGGESTION not in str(history)
+                assert ('<!--pi-next:' in str(messages[-1])) == (i == 5)
                 assert len(history) == i - 1
             files = list((agent / 'sessions').rglob('*.jsonl'))
             assert len(files) == 1, files
             entries = [json.loads(line) for line in files[0].read_text().splitlines()]
+            users = [e['message'] for e in entries if e.get('message', {}).get('role') == 'user']
+            assert len(users) == 5 and '<!--pi-next:' not in str(users)
             replies = [e['message'] for e in entries if e.get('message', {}).get('role') == 'assistant']
             assert [m['content'][0]['text'] for m in replies] == [REPLY + str(i) for i in range(1, 6)]
             assert '<!--pi-next:' not in str(replies) and SUGGESTION not in str(replies)
