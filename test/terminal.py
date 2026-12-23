@@ -29,7 +29,13 @@ class Mock(BaseHTTPRequestHandler):
         self.end_headers()
         # Split the marker across frames long enough for Pi to render each partial update.
         parts = [REPLY + str(n)]
-        if n not in (3, 4):
+        if self.server.smart:
+            if n == 6:
+                self.server.started.set()
+                self.server.release.wait(6)
+            if n % 2 == 0:
+                parts = [json.dumps({'reply': 'result', 'user': SUGGESTION if n == 2 else REQUEST}, ensure_ascii=False)]
+        elif n not in (3, 4):
             draft = {'text': SUGGESTION, 'role': 'user'}
             if n >= 6:
                 draft = {'text': OFFER, 'role': 'assistant'}
@@ -37,6 +43,13 @@ class Mock(BaseHTTPRequestHandler):
                     draft['rewrite'] = {'text': REQUEST, 'role': 'user'}
             payload = json.dumps(draft, ensure_ascii=False)
             parts += ['\n<!', '--pi-ne', 'xt:', payload[:15], payload[15:], '-->']
+        try:
+            self.send_parts(parts, n)
+        except (BrokenPipeError, ConnectionResetError):
+            if not self.server.smart or n != 6:
+                raise
+
+    def send_parts(self, parts, n):
         for chunk in parts + [None]:
             delta = {'content': chunk} if chunk else {}
             if chunk == parts[0]:
@@ -49,17 +62,100 @@ class Mock(BaseHTTPRequestHandler):
         self.wfile.write(b'data: [DONE]\n\n')
 
 
-def check(mode):
+def check_smart(proc, server, agent, submit, mode):
+    submit('/predict')
+    proc.expect_exact('额外请求 0 次')
+    assert 'smart' in proc.before and not server.requests
+    submit('请添加解析函数')
+    proc.expect_exact('[Tab/→]')
+    assert REPLY + '1' in proc.before and SUGGESTION in proc.before
+    assert len(server.requests) == 2
+    proc.send('\x1b[C')
+    proc.expect_exact(SUGGESTION)
+    time.sleep(0.2)
+    assert len(server.requests) == 2
+    submit(' 用 Python。')
+    proc.expect_exact('[Tab/→]')
+    assert len(server.requests) == 4
+    assert REQUEST in proc.before
+    sent = server.requests[2]['messages'][-1]
+    assert sent['role'] == 'user' and SUGGESTION + ' 用 Python。' in str(sent), sent
+    proc.send('\033')
+    time.sleep(0.25)
+    submit('/predict model mock/small')
+    proc.expect_exact('使用该模型处理最近问答')
+    submit('看看覆盖率')
+    proc.expect_exact(REPLY + '5')
+    assert server.started.wait(4), 'prediction did not start'
+    proc.send('草稿')
+    proc.expect_exact('草稿')
+    proc.send('\x15')  # Clear the draft while the provider is still producing the old prediction.
+    time.sleep(0.2)
+    server.release.set()
+    time.sleep(0.35)
+    submit('/predict')
+    proc.expect_exact('后台预测已取消')
+    assert '[Tab/→]' not in proc.before and REQUEST not in proc.before
+    submit('再查一次')
+    proc.expect_exact('[Tab/→]')
+    assert REQUEST in proc.before
+    proc.send('\t')
+    proc.expect_exact(REQUEST)
+    assert len(server.requests) == 8
+    proc.send('\x15')
+    time.sleep(0.2)
+    submit('/predict off')
+    proc.expect_exact('本次会话已关闭下一句预测')
+    submit('已关闭')
+    proc.expect_exact(REPLY + '9')
+    time.sleep(0.75)
+    assert len(server.requests) == 9
+    for i, body in enumerate(server.requests, 1):
+        messages = body['messages']
+        assert '<!--pi-next:' not in str(messages)
+        if i % 2:
+            assert body['model'] == 'local-test'
+            assert len([m for m in messages if m['role'] == 'assistant']) == i // 2
+            assert REQUEST not in str(messages)
+            assert '"assistant":' not in str(messages)
+        else:
+            assert body['model'] == ('local-test' if i < 6 else 'small')
+            assert not body.get('tools')
+            assert [m['role'] for m in messages] == ['system', 'user']
+            log = messages[-1]['content'].splitlines()[:-1]
+            assert len(log) == i
+            assert json.loads(log[-1]) == {'assistant': REPLY + str(i - 1)}
+            assert json.loads(log[0]) == {'user': '请添加解析函数'}
+            assert REQUEST not in str(messages)
+    files = list((agent / 'sessions').rglob('*.jsonl'))
+    assert len(files) == 1
+    raw = files[0].read_text()
+    assert REQUEST not in raw and '<!--pi-next:' not in raw and '草稿' not in raw
+    messages = [json.loads(line).get('message', {}) for line in raw.splitlines()]
+    users = [m for m in messages if m.get('role') == 'user']
+    replies = [m['content'][0]['text'] for m in messages if m.get('role') == 'assistant']
+    assert len(users) == 5 and SUGGESTION + ' 用 Python。' in str(users[1])
+    assert replies == [REPLY + str(i) for i in [1, 3, 5, 7, 9]]
+    print(mode, 'smart OK: 5 prompts, 4 predictions, Right, Tab, cancellation, clean history', flush=True)
+
+
+def check(mode, smart=False):
     with TemporaryDirectory() as directory, ThreadingHTTPServer(('127.0.0.1', 0), Mock) as server:
+        server.smart = smart
+        server.started = threading.Event()
+        server.release = threading.Event()
         server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
         agent = Path(directory)
         (agent / 'pi-next-prompt.ts').write_bytes((ROOT / 'pi-next-prompt.ts').read_bytes())
         config = {'providers': {'mock': {'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
-                  'api': 'openai-completions', 'apiKey': 'demo', 'models': [{'id': 'local-test'}]}}}
+                  'api': 'openai-completions', 'apiKey': 'demo', 'models': [{'id': 'local-test'}, {'id': 'small'}]}}}
         (agent / 'models.json').write_text(json.dumps(config))
         env = dict(os.environ, PI_CODING_AGENT_DIR=directory, PI_OFFLINE='1',
                    TERM='xterm-256color', HOME=directory, PI_CODING_AGENT_SESSION_DIR=str(agent / 'sessions'))
+        for key in list(env):
+            if key.startswith('PI_NEXT_PROMPT_'):
+                del env[key]
         args = ['--no-approve', '--no-extensions', '--no-tools', '--no-skills', '--no-mcp',
                 '--tui-mode', mode, '--model', 'mock/local-test', '-e', './pi-next-prompt.ts']
         proc = pexpect.spawn(str(ROOT / 'node_modules/.bin/pi'), args, encoding='utf-8', timeout=8,
@@ -74,12 +170,16 @@ def check(mode):
             proc.expect_exact('pi-next-prompt.ts')
             time.sleep(0.4)
             submit('/predict test')
-            proc.expect_exact('[Tab]')
+            proc.expect_exact('[Tab/→]')
             assert '本地预览' in proc.before and not server.requests
             proc.send('\033')
             time.sleep(0.25)
+            if smart:
+                return check_smart(proc, server, agent, submit, mode)
+            submit('/predict inline')
+            proc.expect_exact('随回复生成')
             submit('请添加解析函数')
-            proc.expect_exact('[Tab]')
+            proc.expect_exact('[Tab/→]')
             assert REPLY + '1' in proc.before and proc.before.count(SUGGESTION) == 1, proc.before
             assert '<!' not in proc.before and 'pi-ne' not in proc.before, proc.before
             assert len(server.requests) == 1
@@ -88,7 +188,7 @@ def check(mode):
             time.sleep(0.2)
             assert len(server.requests) == 1
             proc.send('\r')
-            proc.expect_exact('[Tab]')
+            proc.expect_exact('[Tab/→]')
             assert len(server.requests) == 2
             assert server.requests[1]['messages'][-1]['role'] == 'user'
             assert SUGGESTION in str(server.requests[1]['messages'][-1])
@@ -100,10 +200,10 @@ def check(mode):
             assert len(server.requests) == 3
             submit('/predict')
             proc.expect_exact('未收到预测标记')
-            assert '[Tab]' not in proc.before
+            assert '[Tab/→]' not in proc.before
             submit('/predict off')
             proc.expect_exact('本次会话已关闭下一句预测')
-            assert '[Tab]' not in proc.before
+            assert '[Tab/→]' not in proc.before
             submit('关闭后试一下')
             proc.expect_exact(REPLY + '4')
             time.sleep(0.45)
@@ -112,19 +212,19 @@ def check(mode):
             submit('/predict strong')
             proc.expect_exact('增强模式')
             submit('再试一次')
-            proc.expect_exact('[Tab]')
+            proc.expect_exact('[Tab/→]')
             time.sleep(0.35)
             assert len(server.requests) == 5
             proc.send('\033')
             time.sleep(0.2)
             submit('还有哪些测试？')
-            proc.expect_exact('[Tab]')
+            proc.expect_exact('[Tab/→]')
             assert REPLY + '6' in proc.before and REQUEST in proc.before and OFFER not in proc.before
             proc.send('\t')
             proc.expect_exact(REQUEST)
             assert len(server.requests) == 6
             proc.send('\r')
-            proc.expect_exact('[Tab]')
+            proc.expect_exact('[Tab/→]')
             assert len(server.requests) == 7
             last = server.requests[-1]['messages'][-1]
             assert last['role'] == 'user' and REQUEST in str(last) and OFFER not in str(last)
@@ -137,7 +237,7 @@ def check(mode):
             time.sleep(0.9)
             submit('/predict')
             proc.expect_exact('缺少用户口吻的建议')
-            assert '[Tab]' not in proc.before and OFFER not in proc.before
+            assert '[Tab/→]' not in proc.before and OFFER not in proc.before
             assert len(server.requests) == 8
             for i, request in enumerate(server.requests, 1):
                 messages = request['messages']
@@ -165,5 +265,7 @@ def check(mode):
 
 
 if __name__ == '__main__':
+    check('regular', smart=True)
+    check('fullscreen', smart=True)
     check('regular')
     check('fullscreen')

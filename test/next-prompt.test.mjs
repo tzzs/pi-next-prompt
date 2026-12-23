@@ -1,71 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { CURSOR_MARKER, getKeybindings, visibleWidth } from "@earendil-works/pi-tui";
-import install from "../pi-next-prompt.ts";
+import { CURSOR_MARKER, visibleWidth } from "@earendil-works/pi-tui";
+import { answer, suggestion, user, marker, structured, tag, tagged, assistant, harness } from "./harness.mjs";
 
-const answer = "已添加解析函数。";
-const suggestion = "给解析函数补上单元测试，覆盖空字符串。";
-const user = text => ({ text, role: "user" });
-const marker = raw => "<!--pi-next:" + raw + "-->";
-const structured = value => marker(JSON.stringify(value));
-const tag = text => structured(user(text));
-const tagged = answer + "\n" + tag(suggestion);
-function assistant(text, stopReason = "stop") {
-  return {
-    role: "assistant", stopReason, content: [{ type: "text", text }],
-    provider: "local", model: "stub", usage: { totalTokens: 30 },
-  };
-}
-
-function setup({ mode = "tui", otherEditor = false } = {}) {
-  const hooks = {}, commands = {}, submissions = [], notifications = [];
-  let editor, transform;
-  install({
-    on: (name, fn) => { hooks[name] = fn; },
-    registerCommand: (name, cmd) => { commands[name] = cmd; },
-    registerMarkdownTransformer(fn, options) {
-      assert.deepEqual(options.messageTypes, ["assistant"]);
-      transform = fn;
-    },
-  });
-  const ctx = {
-    mode, isIdle: () => true, hasPendingMessages: () => false,
-    get modelRegistry() { assert.fail("Prediction must not call a model"); },
-    ui: {
-      getEditorComponent: () => otherEditor ? () => {} : undefined,
-      setEditorComponent(factory) {
-        const tui = { terminal: { rows: 25, columns: 80 }, requestRender() {} };
-        editor = factory(tui, { borderColor: x => x }, getKeybindings());
-        editor.focused = true;
-        editor.onSubmit = text => submissions.push(text);
-      },
-      theme: { fg: (color, text) => color === "dim" ? "\x1b[2m" + text + "\x1b[22m" : text },
-      notify: text => notifications.push(text),
-    },
-  };
-  const emit = (name, payload = {}) => hooks[name](payload, ctx);
-  emit("session_start");
-  function begin(extra = {}) {
-    const input = { messageType: "user", prompt: "请添加解析函数",
-      systemPromptOptions: { sections: { other: "keep" } }, systemPrompt: "base", ...extra };
-    const out = emit("before_agent_start", input);
-    emit("agent_start");
-    return out?.systemPrompt ?? input.systemPromptOptions.sections.pi_next_prompt;
-  }
-  const finish = message => emit("message_end", { message })?.message ?? message;
-  const settle = (aborted = false) => emit("agent_settled", { aborted });
-  function reply(message = assistant(tagged)) {
-    begin();
-    const result = finish(message);
-    settle();
-    return result;
-  }
-  return { editor, ctx, emit, begin, finish, settle, reply, submissions, notifications,
-    stream: (text, isStreaming = true) => transform(text, { isStreaming }),
-    command: arg => commands.predict.handler(arg, ctx),
-    visible: (width = 80) => editor.render(width).join("\n").includes("[Tab]"),
-  };
-}
+const setup = config => harness({ preset: "inline", ...config });
 
 test("one stable instruction, original sections and forced prompts preserved", () => {
   const h = setup();
@@ -139,8 +77,8 @@ test("Esc, typing and Enter cannot submit an unaccepted ghost", () => {
   }
 });
 
-test("both modes take only the model's user rewrite, regardless of the phrasing or language", async () => {
-  for (const mode of ["on", "strong"]) {
+test("both inline modes take only the model's user rewrite, regardless of the phrasing or language", async () => {
+  for (const mode of ["inline", "strong"]) {
     const h = setup();
     await h.command(mode);
     for (const [draft, corrected] of [
@@ -357,7 +295,7 @@ test("off disables prompt injection and editing, including when changed during a
   assert.equal(h.stream(tagged), tagged);
   const original = assistant(tagged);
   assert.equal(h.finish(original), original);
-  await h.command("on");
+  await h.command("inline");
   h.reply();
   assert.ok(h.visible());
   await h.command("off");
@@ -460,7 +398,7 @@ test("strong mode only appends a temporary hint to the latest eligible user turn
   assert.equal(send(), undefined);
   h.begin({ prompt: "密码：example" });
   assert.equal(send(), undefined);
-  await h.command("on");
+  await h.command("inline");
   h.begin();
   assert.equal(send(), undefined);
 });
@@ -473,4 +411,36 @@ test("an answer wrapped entirely in the marker stays readable and is never offer
   assert.equal(h.visible(), false);
   await h.command("");
   assert.match(h.notifications.at(-1), /保留为正文/);
+});
+
+test("Tab and Right accept the entire visible ghost without submitting or blocking normal cursor movement", () => {
+  for (const key of ["\t", "\x1b[9u", "\x1b[C", "\x1bOC", "\x1b[1;1C", "\x1b[57418u"]) {
+    const h = setup();
+    h.reply();
+    assert.ok(h.visible());
+    h.editor.handleInput(key);
+    assert.equal(h.editor.getText(), suggestion, JSON.stringify(key));
+    assert.deepEqual(h.submissions, []);
+    h.editor.handleInput("\x1b[D");
+    h.editor.handleInput("\x1b[C");
+    h.editor.handleInput("!");
+    assert.equal(h.editor.getText(), suggestion + "!");
+    h.editor.handleInput("\r");
+    assert.deepEqual(h.submissions, [suggestion + "!"]);
+  }
+});
+
+test("Right cannot accept hidden or partial text, and modified shortcuts keep Pi's behavior", () => {
+  for (const state of ["unrendered", "narrow", "unfocused", "autocomplete", "shift", "ctrl", "alt", "left"]) {
+    const h = setup();
+    h.reply();
+    if (state === "narrow") assert.equal(h.visible(12), false);
+    else if (state !== "unrendered") assert.ok(h.visible());
+    if (state === "unfocused") h.editor.focused = false;
+    if (state === "autocomplete") h.editor.isShowingAutocomplete = () => true;
+    const keys = { shift: "\x1b[1;2C", ctrl: "\x1b[1;5C", alt: "\x1b[1;3C", left: "\x1b[D" };
+    h.editor.handleInput(keys[state] ?? "\x1b[C");
+    assert.equal(h.editor.getText(), "", state);
+    assert.deepEqual(h.submissions, []);
+  }
 });

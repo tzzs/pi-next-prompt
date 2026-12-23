@@ -1,9 +1,9 @@
 {
   "name": "pi-next-prompt",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "license": "MIT",
-  "description": "Suggest the next user prompt in the Pi terminal using the current reply, without an extra model request.",
+  "description": "Suggest your next message after a Pi reply. Use background prediction or inline mode, then press Tab or Right Arrow to edit.",
   "type": "module",
   "pi": {
     "extensions": [
@@ -11,7 +11,7 @@
     ]
   },
   "scripts": {
-    "check": "tsc --noEmit --strict --skipLibCheck --target es2023 --module nodenext --types node pi-next-prompt.ts",
+    "check": "tsc --noEmit --strict --skipLibCheck --target es2024 --module nodenext --types node pi-next-prompt.ts",
     "test": "node --test test/*.test.mjs",
     "test:terminal": "python3 test/terminal.py"
   },
