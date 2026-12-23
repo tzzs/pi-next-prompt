@@ -3,12 +3,13 @@ import { CURSOR_MARKER, matchesKey, renderFakeCursor, visibleWidth, wrapTextWith
 
 const MARKER = "<!--pi-next:";
 const HEADER = /<!--[ \t]*pi-next[ \t]*[:：]/i;
-const INSTRUCTION = `Answer normally. After each conversational answer append one final line in the format ${MARKER}...--> with the exact request or question the USER would type next to the assistant. Write this line in the user's voice and language, at most 80 characters. No assistant offers, role labels, secrets, decisions, consent or commands. Omit for tool calls and strict-format requests.`;
+const INSTRUCTION = `Write the full assistant answer in normal Markdown first. Only after the answer, predict the user's next message to the assistant. Append a single JSON comment: ${MARKER}{"text":"...","role":"user"}-->
+Infer the next goal from the conversation. Draft a new follow-up in the user's language and style (max 80 characters). Do not repeat the question or answer. After writing the text, check who is speaking and who would do the work. For an assistant offer use role "assistant" and add "rewrite":{"text":"...","role":"user"} in the same object, turning the offer into a user request with all conditions intact. Omit the comment for tool calls, strict output, uncertainty, decisions, consent, secrets or commands.`;
 
 function reminder(prompt: string) {
   return /\p{Script=Han}/u.test(prompt)
-    ? `\n\n[Pi 输入框] 回答后，请预测我会发给你的下一句话，放在最后一行。该行用用户口吻向助手提问或提出请求。严格遵守以下格式：\n你的回答\n${MARKER}我的追问-->`
-    : `\n\n[Pi input hint] Write two parts in this format:\nYour normal answer\n${MARKER}my follow-up question-->\nReplace "my follow-up question" with a request or question I could send you next. Only inside the comment, write as the user addressing the assistant.`;
+    ? `\n\n[Pi 输入框] 按以下格式输出两部分。先正常回答，再预测我作为用户读完后会发给助手的新请求或追问。不要重复原问题。最后一行用 JSON 标明发言人。\n你的完整回答\n${MARKER}{"text":"我的追问","role":"user"}-->`
+    : `\n\n[Pi input hint] Write two parts in this format:\nYour full answer in Markdown\n${MARKER}{"text":"my follow-up question","role":"user"}-->\nReplace "my follow-up question" with my likely next message. Only inside the comment write as the user addressing the assistant.`;
 }
 
 const SENSITIVE = /-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S+|(?:api[_-]?key|password|access[_-]?token|密钥|密码)["']?\s*[:=：]\s*\S/i;
@@ -23,66 +24,63 @@ function candidate(raw: string): string {
   return text;
 }
 
-// Only rewrite a recognizable offer. Never infer a choice or turn a status
-// report into a request. Validate both the extracted action and the final draft.
-function userVoice(text: string): string {
-  // A user may be asking whether they can send the assistant a file.
-  if (/^我(?:可以|能)给[你您].*吗[？?]?$/.test(text)) return text;
-  const zh = text.match(/^[你您]?(?:是否)?(?:要不要|要不|需不需要|需要|希望|想让|要)我(?!们|提供|上传|贴出)/)
-    ?? text.match(/^如果[你您](?:愿意|需要|想)[，, ]*我(?:可以|能|来|会|将)/)
-    ?? text.match(/^我(?:可以|能|来|会|将)(?=(?:继续|再|先|直接|顺便)?(?:帮助?|为|替|给)[你您])/);
-  if (zh) {
-    const action = text.slice(zh[0].length).trim()
-      .replace(/[？?。！!]+$/, "")
-      .replace(/(?:吗|呢|(?<!什|怎)么)$/, "")
-      .replace(/^来/, "")
-      .replace(/^(继续|再|先|直接|顺便)?(?:帮助?|为|替|给)[你您]/, "$1")
-      .trim();
-    if (!candidate(action) || /还是|或者|[？?]|^(?:怎么|如何|做什么)/.test(action)) return "";
-    const task = action.replace(/[你您]的/g, "我的").replace(/给[你您](?=看|$)/, "给我");
-    const prefix = task === "继续" || task.includes("我") ? "请" : "帮我";
-    return candidate(prefix + task + "。");
+// The model determines the speaker in context. Never use an unlabelled string
+// or promote an assistant draft to a user message when a rewrite is missing.
+function readPrediction(raw: string) {
+  const invalid = { text: "", status: "上轮预测格式无效" };
+  const unconfirmed = { text: "", status: "上轮缺少用户口吻的建议" };
+  const filtered = { text: "", status: "上轮建议被过滤" };
+  let draft: unknown;
+  try {
+    draft = JSON.parse(raw);
+  } catch {
+    return invalid;
   }
-
-  const en = text.match(/^(?:(?:would you like|do you (?:want|need)) me to|shall I|let me(?! know))\b/i)
-    ?? text.match(/^if you(?:['’]d like| want),? I (?:can|could)\b/i)
-    ?? text.match(/^(?:I (?:can|could)|can I)(?= (?:help you\b|.* for you\b))/i);
-  if (en) {
-    const action = text.slice(en[0].length).trim()
-      .replace(/[.!?]+$/, "")
-      .replace(/ for you$/i, "")
-      .trim();
-    if (!candidate(action) || /\bor\b|\?|^help you$/i.test(action)) return "";
-    const task = action.replace(/\byour(?= )/gi, "my")
-      .replace(/\b(help|show|tell|send|give|walk|to|for) you\b/gi, "$1 me");
-    return candidate("Please " + task + ".");
-  }
-
-  if (/^(?:用户(?:可能|接下来|想要)|the user (?:might|may|wants)\b|how can I help you\b)/i.test(text)) return "";
-  return text;
+  if (!isDraft(draft)) return invalid;
+  const rewritten = draft.role === "assistant";
+  const selected = rewritten ? draft.rewrite : draft;
+  if (!isDraft(selected) || selected.role !== "user" || "rewrite" in selected) return unconfirmed;
+  const text = candidate(selected.text);
+  if (!text || SENSITIVE.test(draft.text)) return filtered;
+  if (rewritten && text === candidate(draft.text)) return unconfirmed;
+  return { text, status: rewritten ? "上轮模型已改写为用户口吻" : "上轮已生成建议" };
 }
 
-// Some models put the comment right after the final punctuation, or on the
-// first line. Preserve ordinary inline comments, indented code and fenced examples.
-function splitFooter(text: string, streaming: boolean) {
-  if (!text.includes("<")) return;
-  const first = text.match(/^ {0,3}<!--[ \t]*pi-next[ \t]*[:：]([^\r\n]*?)-->[ \t]*\r?\n(?=\s*\S)/i);
-  if (first) return { body: text.slice(first[0].length), raw: first[1] };
+function isDraft(value: unknown): value is { text: string; role: string; rewrite?: unknown } {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    && "text" in value && typeof value.text === "string" && !!value.text.trim()
+    && "role" in value && typeof value.role === "string";
+}
 
+// Ignore code examples. Some providers put the comment first, attach it to
+// punctuation, or pretty-print JSON across multiple lines.
+function splitMarker(text: string, streaming: boolean) {
+  if (!text.includes("<")) return;
   const end = text.trimEnd();
-  const lineStart = end.lastIndexOf("\n") + 1;
-  const line = end.slice(lineStart);
-  const match = HEADER.exec(line);
-  const pos = match?.index ?? line.lastIndexOf("<");
-  if (pos < 0) return;
-  const token = line.slice(pos);
-  // Hide possible prefixes only while the opening delimiter is still streaming.
-  if (!match && !(streaming && MARKER.startsWith(token.replace(/[ \t]/g, "").toLowerCase()))) return;
-  const prefix = line.slice(0, pos);
+  let start = end.lastIndexOf("<!--");
+  const match = start < 0 ? null : HEADER.exec(end.slice(start));
+  if (!match) {
+    if (!streaming) return;
+    // Hide possible prefixes even when the stream splits the opening delimiter.
+    start = end.lastIndexOf("<");
+    if (!MARKER.startsWith(end.slice(start).replace(/[ \t]/g, "").toLowerCase())) return;
+  }
+  const token = end.slice(start);
+
+  const lineStart = end.lastIndexOf("\n", start) + 1;
+  const prefix = end.slice(lineStart, start);
   const standalone = /^ {0,3}$/.test(prefix);
   if (!standalone && !/[。！？.!?][ \t]*$/.test(prefix)) return;
-  const start = standalone ? lineStart : lineStart + prefix.trimEnd().length;
-  const body = text.slice(0, start).replace(/\r?\n$/, "");
+  const close = token.indexOf("-->");
+  const raw = match && close >= 0 ? token.slice(match[0].length, close) : undefined;
+  if (close >= 0 && close + 3 !== token.length) {
+    if (lineStart !== 0 || !standalone) return;
+    const rest = text.slice(start + close + 3);
+    if (!/^[ \t]*\r?\n/.test(rest)) return;
+    return { body: rest.replace(/^[ \t]*\r?\n/, ""), raw };
+  }
+  const from = standalone ? lineStart : lineStart + prefix.trimEnd().length;
+  const body = text.slice(0, from).replace(/\r?\n$/, "");
   if (body.includes("```") || body.includes("~~~")) {
     let fence = "";
     for (const match of body.matchAll(/^ {0,3}(`{3,}|~{3,})(.*)$/gm)) {
@@ -91,9 +89,19 @@ function splitFooter(text: string, streaming: boolean) {
     }
     if (fence) return;
   }
-  const close = token.indexOf("-->");
-  if (close >= 0 && close + 3 !== token.length) return;
-  return { body, raw: match && close >= 0 ? token.slice(match[0].length, close) : undefined };
+  return { body, raw };
+}
+
+function splitFooter(text: string, streaming: boolean) {
+  const footer = splitMarker(text, streaming);
+  if (!footer) return;
+  // A repeated footer is ambiguous. Strip all copies without choosing one.
+  let extra;
+  while ((extra = splitMarker(footer.body, streaming))) {
+    footer.body = extra.body;
+    footer.raw = "";
+  }
+  return footer;
 }
 
 class NextPromptEditor extends CustomEditor {
@@ -260,7 +268,7 @@ export default function nextPrompt(pi: ExtensionAPI) {
   }, { messageTypes: ["assistant"] });
 
   // Pi applies this replacement before displaying and persisting the completed message.
-  pi.on("message_end", ({ message }) => {
+  pi.on("message_end", ({ message }, ctx) => {
     if (!active) return;
     if (message.role === "user" || message.role === "toolResult") pending = "";
     if (message.role !== "assistant") return;
@@ -280,17 +288,27 @@ export default function nextPrompt(pi: ExtensionAPI) {
     const content = blocks.slice();
     let body = footer.body;
     const hasBody = !!body.trim() || blocks.some((b, i) => i !== index && b.type === "text" && b.text.trim());
-    if (complete && !hasBody && footer.raw?.trim()) {
-      // Some models wrap the entire answer. Never discard it or offer it as user input.
-      status = "模型只返回了预测标记，内容已保留为正文";
-      body = footer.raw.trim();
+    if (complete && !hasBody) {
+      // Recover plain answers accidentally enclosed in the old marker, never JSON drafts.
+      const raw = footer.raw?.trim();
+      if (raw && !raw.startsWith("{") && !raw.startsWith("[")) {
+        status = "模型只返回了预测标记，内容已保留为正文";
+        body = raw;
+      } else {
+        status = "模型只返回了预测标记，缺少正文";
+        ctx.ui.notify("模型只返回了预测标记。可用 /predict off 关闭预测后重试。", "warning");
+      }
     } else if (enabled && complete && hasBody) {
       if (footer.raw === undefined) status = "上轮预测标记不完整";
       else {
-        const text = candidate(footer.raw);
-        pending = userVoice(text);
-        if (!pending) status = text ? "上轮建议无法转换，已跳过" : "上轮建议被过滤";
-        else status = pending === text ? "上轮已生成建议" : "上轮已转为用户口吻";
+        const result = readPrediction(footer.raw);
+        const repeatsAnswer = blocks.some((b, i) =>
+          b.type === "text" && (i === index ? body : b.text).trim() === result.text);
+        if (result.text && repeatsAnswer) status = "上轮建议重复了回复正文";
+        else {
+          pending = result.text;
+          status = result.status;
+        }
       }
     }
     if (body) content[index] = { ...block, text: body };

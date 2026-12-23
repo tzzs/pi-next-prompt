@@ -5,7 +5,10 @@ import install from "../pi-next-prompt.ts";
 
 const answer = "已添加解析函数。";
 const suggestion = "给解析函数补上单元测试，覆盖空字符串。";
-const tag = text => "<!--pi-next:" + text + "-->";
+const user = text => ({ text, role: "user" });
+const marker = raw => "<!--pi-next:" + raw + "-->";
+const structured = value => marker(JSON.stringify(value));
+const tag = text => structured(user(text));
 const tagged = answer + "\n" + tag(suggestion);
 function assistant(text, stopReason = "stop") {
   return {
@@ -70,6 +73,8 @@ test("one stable instruction, original sections and forced prompts preserved", (
   const instruction = h.begin({ systemPromptOptions: opts });
   assert.match(instruction, /<!--pi-next:/);
   assert.match(instruction, /user.+to the assistant/i);
+  assert.match(instruction, /"role":"user"/);
+  assert.match(instruction, /"rewrite"/);
   assert.equal(opts.sections.other, "keep");
   assert.equal(h.begin(), instruction);
   assert.equal(h.begin({ systemPromptOptions: { forceSystemPrompt: "base" } }), "base\n\n" + instruction);
@@ -134,58 +139,99 @@ test("Esc, typing and Enter cannot submit an unaccepted ghost", () => {
   }
 });
 
-test("both modes turn assistant offers into editable requests and leave history clean", async () => {
+test("both modes take only the model's user rewrite, regardless of the phrasing or language", async () => {
   for (const mode of ["on", "strong"]) {
     const h = setup();
     await h.command(mode);
-    for (const [offer, request] of [
-      ["要不要我跟进修复并在提交后重跑测试？", "帮我跟进修复并在提交后重跑测试。"],
-      ["需要我帮你更新文档吗？", "帮我更新文档。"],
-      ["要不要我再帮你跑一遍测试？", "帮我再跑一遍测试。"],
-      ["你希望我继续吗？", "请继续。"],
-      ["“我可以帮你检查日志。”", "帮我检查日志。"],
-      ["如果你愿意，我可以继续排查。", "帮我继续排查。"],
-      ["需要我把结果发给你吗？", "请把结果发给我。"],
-      ["要不要我给你写个示例？", "帮我写个示例。"],
-      ["Would you like me to run the tests?", "Please run the tests."],
-      ["Do you want me to continue?", "Please continue."],
-      ["Shall I fix this?", "Please fix this."],
-      ["I can run the tests for you.", "Please run the tests."],
-      ["If you'd like, I can run it.", "Please run it."],
-      ["I can help you check your logs.", "Please help me check my logs."],
-      ["Would you like me to show you your-config.yml?", "Please show me your-config.yml."],
+    for (const [draft, corrected] of [
+      ["我可以顺手把测试也跑了，需要吗？", "改完后再跑一遍测试。"],
+      ["界面那边一提交，我顺带验一下？", "等界面改动提交后，帮我验证一下。"],
+      ["Fancy a look at the CI logs?", "Show me the CI logs."],
+      ["¿Le echo un vistazo al registro?", "Revisa el registro del servidor."],
+      ["差分も確認しておきましょうか？", "差分も確認してください。"],
     ]) {
       h.begin();
-      const raw = answer + "\n" + tag(offer);
+      const raw = answer + "\n" + structured({ text: draft, role: "assistant", rewrite: user(corrected) });
       assert.equal(h.stream(raw), answer);
       assert.deepEqual(h.finish(assistant(raw)), assistant(answer));
       assert.equal(h.visible(), false);
       h.settle();
-      assert.ok(h.visible(), offer);
+      assert.ok(h.visible(), draft);
       assert.equal(h.editor.getText(), "");
       await h.command("");
-      assert.match(h.notifications.at(-1), /已转为用户口吻/);
+      assert.match(h.notifications.at(-1), /模型已改写/);
       h.editor.handleInput("\t");
-      assert.equal(h.editor.getText(), request, offer);
+      assert.equal(h.editor.getText(), corrected);
       assert.deepEqual(h.submissions, []);
       h.editor.setText("");
     }
   }
 });
 
-test("ambiguous offers, non-actions and unsafe or oversized rewrites stay out of the draft", () => {
-  for (const text of [
-    "用户可能想知道测试结果。", "The user might ask for logs.", "How can I help you?",
-    "你希望我做什么？", "需要我帮你吗？", "要不要我先改代码还是先跑测试？",
-    "Would you like me to run tests or edit the code?", "Shall I /exit?", "要不要我!echo hello？",
-    "需要我帮你保存密码：example 吗？", "Let me " + "a".repeat(73),
+test("unlabelled, malformed, contradictory and uncorrected drafts never reach the editor", async () => {
+  const offer = "我可以顺手把测试也跑了，需要吗？";
+  const draft = { text: offer, role: "assistant" };
+  for (const [footer, reason] of [
+    [marker(offer), /格式无效/],
+    [marker('{"text":"oops",}'), /格式无效/],
+    [structured({ text: offer }), /格式无效/],
+    [structured({ text: 1, role: "user" }), /格式无效/],
+    [structured([user(suggestion)]), /格式无效/],
+    [structured(null), /格式无效/],
+    [structured({ text: offer, role: "unknown" }), /缺少用户/],
+    [structured(draft), /缺少用户/],
+    [structured({ ...draft, rewrite: suggestion }), /缺少用户/],
+    [structured({ ...draft, rewrite: user(offer) }), /缺少用户/],
+    [structured({ ...draft, rewrite: user("“" + offer + "”") }), /缺少用户/],
+    [structured({ ...draft, rewrite: { text: suggestion, role: "assistant" } }), /缺少用户/],
+    [structured({ ...user(offer), rewrite: user(suggestion) }), /缺少用户/],
+    [structured({ ...draft, rewrite: user("/exit") }), /被过滤/],
+    [structured({ ...draft, rewrite: user("a".repeat(81)) }), /被过滤/],
+    [structured({ ...draft, rewrite: user("abc\x1b[31m") }), /被过滤/],
+    [structured({ ...draft, text: "password=example", rewrite: user(suggestion) }), /被过滤/],
+    [tag(answer), /重复/],
+    [tag(suggestion) + "\n" + tag("Another draft"), /格式无效/],
   ]) {
     const h = setup();
-    assert.deepEqual(h.reply(assistant(answer + "\n" + tag(text))), assistant(answer));
-    assert.equal(h.visible(), false, text);
+    assert.deepEqual(h.reply(assistant(answer + "\n" + footer)), assistant(answer));
+    assert.equal(h.visible(), false, footer);
     h.editor.handleInput("\t");
     assert.equal(h.editor.getText(), "");
+    await h.command("");
+    assert.match(h.notifications.at(-1), reason);
   }
+});
+
+test("structured comments stay hidden even when pretty-printed or sent without an answer", () => {
+  const h = setup();
+  const pretty = marker(JSON.stringify(user(suggestion), null, 2));
+  h.begin();
+  for (let i = 1; i <= pretty.length; i++) {
+    assert.equal(h.stream(answer + "\n" + pretty.slice(0, i)), answer);
+  }
+  assert.deepEqual(h.finish(assistant(answer + "\n" + pretty)), assistant(answer));
+  h.settle();
+  assert.ok(h.visible());
+  assert.deepEqual(h.reply(assistant(pretty)).content, []);
+  assert.equal(h.visible(), false);
+  assert.match(h.notifications.at(-1), /缺少正文|只返回了预测标记/);
+});
+
+test("a comparison character in the message does not expose partial JSON", () => {
+  const h = setup();
+  h.begin();
+  const footer = tag("Why does x < y fail here?");
+  for (let i = 1; i <= footer.length; i++) {
+    assert.equal(h.stream(answer + "\n" + footer.slice(0, i)), answer);
+  }
+});
+
+test("duplicate answer text in a separate prediction block stays out of the editor", () => {
+  const h = setup();
+  const reply = assistant(answer);
+  reply.content.push({type: "text", text: tag(answer)});
+  assert.deepEqual(h.reply(reply), assistant(answer));
+  assert.equal(h.visible(), false);
 });
 
 test("user requests and questions keep their wording through Tab and Enter", () => {
@@ -193,7 +239,8 @@ test("user requests and questions keep their wording through Tab and Enter", () 
     "等修复提交后，帮我再跑一遍测试。", "你能帮我检查一下吗？", "我应该怎么验证？",
     "需要我提供哪些日志？", "我可以给你发日志吗？", "需要我们改配置吗？", "可以直接跑测试吗？",
     "Can you run the tests for me?", "How can I reproduce this?", "Should I update Pi?",
-    "Let me know when the tests finish.",
+    "Let me know when the tests finish.", "Would you like me to upload the logs?",
+    "要不要我发一下截图？", "Montre-moi la configuration.", "次に何を確認すればいいですか？",
   ]) {
     const h = setup();
     h.reply(assistant(answer + "\n" + tag(prompt)));
@@ -320,8 +367,8 @@ test("off disables prompt injection and editing, including when changed during a
 test("model variations at the start or after punctuation work in the stream and in history", () => {
   for (const text of [
     answer + tag(suggestion),
-    answer + "   <!-- PI-NEXT ：" + suggestion + "-->",
-    answer + "\r\n<!-- Pi-Next : " + suggestion + " -->",
+    answer + "   <!-- PI-NEXT ：" + JSON.stringify(user(suggestion)) + "-->",
+    answer + "\r\n<!-- Pi-Next : " + JSON.stringify(user(suggestion)) + " -->",
     tag(suggestion) + "\n" + answer,
   ]) {
     const h = setup();
@@ -422,7 +469,7 @@ test("strong mode only appends a temporary hint to the latest eligible user turn
 test("an answer wrapped entirely in the marker stays readable and is never offered as a draft", async () => {
   const h = setup();
   const raw = "DictReader uses the first line as a header. Pass fieldnames to supply the column names yourself.";
-  assert.deepEqual(h.reply(assistant(tag(raw))), assistant(raw));
+  assert.deepEqual(h.reply(assistant(marker(raw))), assistant(raw));
   assert.equal(h.visible(), false);
   await h.command("");
   assert.match(h.notifications.at(-1), /保留为正文/);

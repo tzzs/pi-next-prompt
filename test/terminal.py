@@ -11,8 +11,8 @@ import pexpect
 
 ROOT = Path(__file__).resolve().parents[1]
 SUGGESTION = '给解析函数补上单元测试，覆盖空字符串。'
-OFFER = '要不要我再帮你跑一遍测试？'
-REQUEST = '帮我再跑一遍测试。'
+OFFER = '这一版落地，我顺手验一下？'
+REQUEST = '等这版提交后再帮我跑一遍测试。'
 REPLY = '我已添加解析函数，尚未添加单元测试。'
 
 
@@ -30,7 +30,13 @@ class Mock(BaseHTTPRequestHandler):
         # Split the marker across frames long enough for Pi to render each partial update.
         parts = [REPLY + str(n)]
         if n not in (3, 4):
-            parts += ['\n<!', '--pi-ne', 'xt:', OFFER if n >= 6 else SUGGESTION, '-->']
+            draft = {'text': SUGGESTION, 'role': 'user'}
+            if n >= 6:
+                draft = {'text': OFFER, 'role': 'assistant'}
+                if n != 8:
+                    draft['rewrite'] = {'text': REQUEST, 'role': 'user'}
+            payload = json.dumps(draft, ensure_ascii=False)
+            parts += ['\n<!', '--pi-ne', 'xt:', payload[:15], payload[15:], '-->']
         for chunk in parts + [None]:
             delta = {'content': chunk} if chunk else {}
             if chunk == parts[0]:
@@ -125,12 +131,21 @@ def check(mode):
             proc.send('\033')
             time.sleep(0.2)
             submit('/predict')
-            proc.expect_exact('已转为用户口吻')
+            proc.expect_exact('模型已改写为用户口吻')
+            submit('再检查一次')
+            proc.expect_exact(REPLY + '8')
+            time.sleep(0.9)
+            submit('/predict')
+            proc.expect_exact('缺少用户口吻的建议')
+            assert '[Tab]' not in proc.before and OFFER not in proc.before
+            assert len(server.requests) == 8
             for i, request in enumerate(server.requests, 1):
                 messages = request['messages']
                 system = [m for m in messages if m['role'] in ('developer', 'system')]
                 history = [m for m in messages if m['role'] == 'assistant']
                 assert ('<!--pi-next:' in str(system)) == (i != 4), i
+                assert ('"rewrite"' in str(system)) == (i != 4), i
+                assert OFFER not in str(history)
                 assert '<!--pi-next:' not in str(history) and SUGGESTION not in str(history)
                 assert ('<!--pi-next:' in str(messages[-1])) == (i >= 5)
                 assert len(history) == i - 1
@@ -138,12 +153,12 @@ def check(mode):
             assert len(files) == 1, files
             entries = [json.loads(line) for line in files[0].read_text().splitlines()]
             users = [e['message'] for e in entries if e.get('message', {}).get('role') == 'user']
-            assert len(users) == 7 and '<!--pi-next:' not in str(users)
+            assert len(users) == 8 and '<!--pi-next:' not in str(users)
             replies = [e['message'] for e in entries if e.get('message', {}).get('role') == 'assistant']
-            assert [m['content'][0]['text'] for m in replies] == [REPLY + str(i) for i in range(1, 8)]
+            assert [m['content'][0]['text'] for m in replies] == [REPLY + str(i) for i in range(1, 9)]
             assert '<!--pi-next:' not in str(replies) and SUGGESTION not in str(replies)
-            assert REQUEST in str(users[-1]) and OFFER not in str(users)
-            print(mode, 'OK: 7 prompts, 7 requests, 7 clean assistant messages')
+            assert REQUEST in str(users[-2]) and OFFER not in str(users)
+            print(mode, 'OK: 8 prompts, 8 requests, 8 clean assistant messages')
         finally:
             proc.close(force=True)
             server.shutdown()

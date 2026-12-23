@@ -43,27 +43,32 @@ When switching to the Git package, move any older single-file copy out of `~/.pi
 
 ## How it works
 
-In standard mode the extension adds a short system instruction asking the model to end each conversational answer with a prediction. For example, the raw answer might look like this.
+In both modes the current model uses the conversation to predict the next message and identify its speaker. The extension asks for one JSON comment at the end of a normal answer.
 
 ```text
 DictReader uses the first row as column names.
-<!--pi-next:Show me how to keep it.-->
+<!--pi-next:{"text":"Show me how to keep the first row.","role":"user"}-->
 ```
 
-Pi Next Prompt hides the marker during streaming and removes the recognized comment before Pi saves the assistant message. Once tools, retries, and queued messages have finished, the extension displays the suggestion in the empty, focused editor. If the model omits it, the editor stays empty.
+When the model identifies an assistant offer, it can supply a user request in the same comment. For example, only “Run the tests after the patch lands.” would be eligible for the editor here.
 
-Both modes ask the model to write in your voice. If the model offers to do something, the extension converts common English and Chinese offers into editable requests locally. For example, “Would you like me to run the tests again?” becomes “Please run the tests again.”
+```text
+<!--pi-next:{"text":"I can run the tests once the patch lands.","role":"assistant","rewrite":{"text":"Run the tests after the patch lands.","role":"user"}}-->
+```
 
-Run `/predict` to see whether the last suggestion was converted. The extension skips ambiguous choices and offers with no clear action. The rules can miss unfamiliar wording, so review the draft before sending. Conversion makes no additional model request.
+Pi Next Prompt hides the comment during streaming and removes it before saving the answer. It checks the structure, role, length, and safety of the suggestion. It never rewrites phrases locally. After the turn finishes, only a message marked `user` can appear in the empty, focused editor. A missing or malformed prediction, an unlabelled 0.3.x suggestion, or an assistant offer without a valid rewrite leaves the editor empty.
+
+The model can still mislabel the speaker or misunderstand your intent. Review the draft before sending. There is no second model request for rewriting or verification.
 
 **Strong mode is optional.** If the model often skips predictions, run `/predict strong` before your next question. The extension adds a formatting reminder to a copy of the latest user message in the outgoing request. Your saved message stays unchanged. This can affect the answer and prompt caching. Use `/predict on` to return to the system instruction alone.
 
-**Cost and privacy.** The instruction, optional reminder and suggestion use tokens in the existing request. Pi can still make requests for its own tools and retries. This extension never sends drafts to a prediction service. The model provider and other extensions that read the raw response stream can see the original output.
+**Cost and privacy.** The instruction, optional reminder and structured prediction use tokens in the existing request. Pi can still make requests for its own tools and retries. This extension never sends drafts to a prediction service. The model provider and other extensions that read the raw response stream can see the original output.
 
 ## Troubleshooting
 
 - **Empty editor?** Run `/predict test`. If you see a gray preview with `[Tab]`, press Esc, ask a question and run `/predict` after the reply. If the test command is missing, update the package and run `/reload`.
 - **Missing marker (`未收到预测标记`)?** Try `/predict strong`. Models can still omit the prediction. The extension never retries to get one.
+- **Invalid format or missing user role?** `预测格式无效` means the structured prediction was invalid. `缺少用户口吻的建议` means the model did not supply a usable user message.
 - **Filtered suggestion (`建议被过滤`)?** Placeholders, command prefixes, control characters, some common secret patterns and suggestions over 80 characters are rejected. An existing draft, an open completion menu, a narrow terminal or an interrupted reply can also prevent display.
 - **Seeing a marker in the answer?** Models can deviate from the expected format. For exact JSON, code, or verbatim output, use `/predict off` before sending your request.
 - **Using another custom editor?** Pi Next Prompt skips setup if another extension already owns the editor. An editor loaded later may replace it. Older Pi versions may lack the required hooks.
