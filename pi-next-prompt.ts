@@ -23,14 +23,43 @@ function candidate(raw: string): string {
   return text;
 }
 
-// Drop clear assistant offers. Rewriting them as requests could imply user consent.
-function soundsLikeAssistant(text: string): boolean {
-  return /^[你您]?(?:是否)?(?:要不要|要不|需不需要|需要|希望|想让|要)我(?!们|提供|上传|贴出)/.test(text)
-    || /^我(?:可以|能|来|会|将)(?:继续|再)?(?:帮|为|替)[你您]/.test(text)
-    || /^如果[你您](?:愿意|需要|想)[，, ]*我(?:可以|能|来|会|将)/.test(text)
-    || /^(?:(?:would you like|do you (?:want|need)) me to|shall I|let me(?! know)|how can I help you)\b/i.test(text)
-    || /^(?:if you(?:['’]d like| want),? I (?:can|could)|I (?:can|could) (?:help you|.* for you))\b/i.test(text)
-    || /^(?:用户(?:可能|接下来|想要)|the user (?:might|may|wants)\b)/i.test(text);
+// Only rewrite a recognizable offer. Never infer a choice or turn a status
+// report into a request. Validate both the extracted action and the final draft.
+function userVoice(text: string): string {
+  // A user may be asking whether they can send the assistant a file.
+  if (/^我(?:可以|能)给[你您].*吗[？?]?$/.test(text)) return text;
+  const zh = text.match(/^[你您]?(?:是否)?(?:要不要|要不|需不需要|需要|希望|想让|要)我(?!们|提供|上传|贴出)/)
+    ?? text.match(/^如果[你您](?:愿意|需要|想)[，, ]*我(?:可以|能|来|会|将)/)
+    ?? text.match(/^我(?:可以|能|来|会|将)(?=(?:继续|再|先|直接|顺便)?(?:帮助?|为|替|给)[你您])/);
+  if (zh) {
+    const action = text.slice(zh[0].length).trim()
+      .replace(/[？?。！!]+$/, "")
+      .replace(/(?:吗|呢|(?<!什|怎)么)$/, "")
+      .replace(/^来/, "")
+      .replace(/^(继续|再|先|直接|顺便)?(?:帮助?|为|替|给)[你您]/, "$1")
+      .trim();
+    if (!candidate(action) || /还是|或者|[？?]|^(?:怎么|如何|做什么)/.test(action)) return "";
+    const task = action.replace(/[你您]的/g, "我的").replace(/给[你您](?=看|$)/, "给我");
+    const prefix = task === "继续" || task.includes("我") ? "请" : "帮我";
+    return candidate(prefix + task + "。");
+  }
+
+  const en = text.match(/^(?:(?:would you like|do you (?:want|need)) me to|shall I|let me(?! know))\b/i)
+    ?? text.match(/^if you(?:['’]d like| want),? I (?:can|could)\b/i)
+    ?? text.match(/^(?:I (?:can|could)|can I)(?= (?:help you\b|.* for you\b))/i);
+  if (en) {
+    const action = text.slice(en[0].length).trim()
+      .replace(/[.!?]+$/, "")
+      .replace(/ for you$/i, "")
+      .trim();
+    if (!candidate(action) || /\bor\b|\?|^help you$/i.test(action)) return "";
+    const task = action.replace(/\byour(?= )/gi, "my")
+      .replace(/\b(help|show|tell|send|give|walk|to|for) you\b/gi, "$1 me");
+    return candidate("Please " + task + ".");
+  }
+
+  if (/^(?:用户(?:可能|接下来|想要)|the user (?:might|may|wants)\b|how can I help you\b)/i.test(text)) return "";
+  return text;
 }
 
 // Some models put the comment right after the final punctuation, or on the
@@ -259,12 +288,9 @@ export default function nextPrompt(pi: ExtensionAPI) {
       if (footer.raw === undefined) status = "上轮预测标记不完整";
       else {
         const text = candidate(footer.raw);
-        if (!text) status = "上轮建议被过滤";
-        else if (soundsLikeAssistant(text)) status = "上轮建议像助手发言，已过滤";
-        else {
-          pending = text;
-          status = "上轮已生成建议";
-        }
+        pending = userVoice(text);
+        if (!pending) status = text ? "上轮建议无法转换，已跳过" : "上轮建议被过滤";
+        else status = pending === text ? "上轮已生成建议" : "上轮已转为用户口吻";
       }
     }
     if (body) content[index] = { ...block, text: body };

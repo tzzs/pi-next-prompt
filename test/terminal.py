@@ -12,6 +12,7 @@ import pexpect
 ROOT = Path(__file__).resolve().parents[1]
 SUGGESTION = '给解析函数补上单元测试，覆盖空字符串。'
 OFFER = '要不要我再帮你跑一遍测试？'
+REQUEST = '帮我再跑一遍测试。'
 REPLY = '我已添加解析函数，尚未添加单元测试。'
 
 
@@ -29,7 +30,7 @@ class Mock(BaseHTTPRequestHandler):
         # Split the marker across frames long enough for Pi to render each partial update.
         parts = [REPLY + str(n)]
         if n not in (3, 4):
-            parts += ['\n<!', '--pi-ne', 'xt:', OFFER if n == 6 else SUGGESTION, '-->']
+            parts += ['\n<!', '--pi-ne', 'xt:', OFFER if n >= 6 else SUGGESTION, '-->']
         for chunk in parts + [None]:
             delta = {'content': chunk} if chunk else {}
             if chunk == parts[0]:
@@ -111,12 +112,20 @@ def check(mode):
             proc.send('\033')
             time.sleep(0.2)
             submit('还有哪些测试？')
-            proc.expect_exact(REPLY + '6')
-            time.sleep(0.85)
-            submit('/predict')
-            proc.expect_exact('像助手发言')
-            assert '[Tab]' not in proc.before and OFFER not in proc.before
+            proc.expect_exact('[Tab]')
+            assert REPLY + '6' in proc.before and REQUEST in proc.before and OFFER not in proc.before
+            proc.send('\t')
+            proc.expect_exact(REQUEST)
             assert len(server.requests) == 6
+            proc.send('\r')
+            proc.expect_exact('[Tab]')
+            assert len(server.requests) == 7
+            last = server.requests[-1]['messages'][-1]
+            assert last['role'] == 'user' and REQUEST in str(last) and OFFER not in str(last)
+            proc.send('\033')
+            time.sleep(0.2)
+            submit('/predict')
+            proc.expect_exact('已转为用户口吻')
             for i, request in enumerate(server.requests, 1):
                 messages = request['messages']
                 system = [m for m in messages if m['role'] in ('developer', 'system')]
@@ -129,11 +138,12 @@ def check(mode):
             assert len(files) == 1, files
             entries = [json.loads(line) for line in files[0].read_text().splitlines()]
             users = [e['message'] for e in entries if e.get('message', {}).get('role') == 'user']
-            assert len(users) == 6 and '<!--pi-next:' not in str(users)
+            assert len(users) == 7 and '<!--pi-next:' not in str(users)
             replies = [e['message'] for e in entries if e.get('message', {}).get('role') == 'assistant']
-            assert [m['content'][0]['text'] for m in replies] == [REPLY + str(i) for i in range(1, 7)]
+            assert [m['content'][0]['text'] for m in replies] == [REPLY + str(i) for i in range(1, 8)]
             assert '<!--pi-next:' not in str(replies) and SUGGESTION not in str(replies)
-            print(mode, 'OK: 6 prompts, 6 requests, 6 clean assistant messages')
+            assert REQUEST in str(users[-1]) and OFFER not in str(users)
+            print(mode, 'OK: 7 prompts, 7 requests, 7 clean assistant messages')
         finally:
             proc.close(force=True)
             server.shutdown()

@@ -134,36 +134,64 @@ test("Esc, typing and Enter cannot submit an unaccepted ghost", () => {
   }
 });
 
-test("assistant offers are removed from history and never become user drafts", async () => {
+test("both modes turn assistant offers into editable requests and leave history clean", async () => {
   for (const mode of ["on", "strong"]) {
     const h = setup();
     await h.command(mode);
-    for (const offer of [
-      "要不要我等修复提交后再跑一遍测试？", "需要我帮你更新文档吗？", "你希望我继续吗？",
-      "“我可以帮你检查日志。”", "如果你愿意，我可以继续排查。", "用户可能想知道测试结果。",
-      "Would you like me to run the tests?", "Do you want me to continue?",
-      "Shall I fix this?", "I can run the tests for you.", "If you'd like, I can run it.",
-      "The user might ask for logs.",
+    for (const [offer, request] of [
+      ["要不要我跟进修复并在提交后重跑测试？", "帮我跟进修复并在提交后重跑测试。"],
+      ["需要我帮你更新文档吗？", "帮我更新文档。"],
+      ["要不要我再帮你跑一遍测试？", "帮我再跑一遍测试。"],
+      ["你希望我继续吗？", "请继续。"],
+      ["“我可以帮你检查日志。”", "帮我检查日志。"],
+      ["如果你愿意，我可以继续排查。", "帮我继续排查。"],
+      ["需要我把结果发给你吗？", "请把结果发给我。"],
+      ["要不要我给你写个示例？", "帮我写个示例。"],
+      ["Would you like me to run the tests?", "Please run the tests."],
+      ["Do you want me to continue?", "Please continue."],
+      ["Shall I fix this?", "Please fix this."],
+      ["I can run the tests for you.", "Please run the tests."],
+      ["If you'd like, I can run it.", "Please run it."],
+      ["I can help you check your logs.", "Please help me check my logs."],
+      ["Would you like me to show you your-config.yml?", "Please show me your-config.yml."],
     ]) {
       h.begin();
       const raw = answer + "\n" + tag(offer);
       assert.equal(h.stream(raw), answer);
       assert.deepEqual(h.finish(assistant(raw)), assistant(answer));
+      assert.equal(h.visible(), false);
       h.settle();
-      assert.equal(h.visible(), false, offer);
-      h.editor.handleInput("\t");
+      assert.ok(h.visible(), offer);
       assert.equal(h.editor.getText(), "");
       await h.command("");
-      assert.match(h.notifications.at(-1), /像助手发言/);
+      assert.match(h.notifications.at(-1), /已转为用户口吻/);
+      h.editor.handleInput("\t");
+      assert.equal(h.editor.getText(), request, offer);
+      assert.deepEqual(h.submissions, []);
+      h.editor.setText("");
     }
-    assert.deepEqual(h.submissions, []);
+  }
+});
+
+test("ambiguous offers, non-actions and unsafe or oversized rewrites stay out of the draft", () => {
+  for (const text of [
+    "用户可能想知道测试结果。", "The user might ask for logs.", "How can I help you?",
+    "你希望我做什么？", "需要我帮你吗？", "要不要我先改代码还是先跑测试？",
+    "Would you like me to run tests or edit the code?", "Shall I /exit?", "要不要我!echo hello？",
+    "需要我帮你保存密码：example 吗？", "Let me " + "a".repeat(73),
+  ]) {
+    const h = setup();
+    assert.deepEqual(h.reply(assistant(answer + "\n" + tag(text))), assistant(answer));
+    assert.equal(h.visible(), false, text);
+    h.editor.handleInput("\t");
+    assert.equal(h.editor.getText(), "");
   }
 });
 
 test("user requests and questions keep their wording through Tab and Enter", () => {
   for (const prompt of [
     "等修复提交后，帮我再跑一遍测试。", "你能帮我检查一下吗？", "我应该怎么验证？",
-    "需要我提供哪些日志？", "需要我们改配置吗？", "可以直接跑测试吗？",
+    "需要我提供哪些日志？", "我可以给你发日志吗？", "需要我们改配置吗？", "可以直接跑测试吗？",
     "Can you run the tests for me?", "How can I reproduce this?", "Should I update Pi?",
     "Let me know when the tests finish.",
   ]) {

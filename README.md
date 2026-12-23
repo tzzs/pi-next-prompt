@@ -52,7 +52,9 @@ DictReader uses the first row as column names.
 
 Pi Next Prompt hides the marker during streaming and removes the recognized comment before Pi saves the assistant message. Once tools, retries, and queued messages have finished, the extension displays the suggestion in the empty, focused editor. If the model omits it, the editor stays empty.
 
-Both modes ask the model to draft a message you could send, such as “Can you run the tests again?” The extension filters common assistant offers in English and Chinese, such as “Would you like me to run the tests?” It leaves the editor empty when it detects one. These checks can miss unfamiliar phrasing. Review the draft before sending.
+Both modes ask the model to write in your voice. If the model offers to do something, the extension converts common English and Chinese offers into editable requests locally. For example, “Would you like me to run the tests again?” becomes “Please run the tests again.”
+
+Run `/predict` to see whether the last suggestion was converted. The extension skips ambiguous choices and offers with no clear action. The rules can miss unfamiliar wording, so review the draft before sending. Conversion makes no additional model request.
 
 **Strong mode is optional.** If the model often skips predictions, run `/predict strong` before your next question. The extension adds a formatting reminder to a copy of the latest user message in the outgoing request. Your saved message stays unchanged. This can affect the answer and prompt caching. Use `/predict on` to return to the system instruction alone.
 
