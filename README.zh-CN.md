@@ -56,6 +56,7 @@ pi install git:github.com/tzzs/pi-next-prompt
 - 输入限于独立预测指令和当前分支最近最多四轮完整问答。每轮用户消息最多取 600 个字符，助手正文最多取 1,200 个字符，过长时保留开头和结尾。不复制主系统提示词、隐藏推理、工具调用、工具结果、图片块或未提交的草稿。已经粘贴在消息里或被最终回复引用的文本仍可能包含在内。
 - 检出常见密钥或密码格式时，跳过该轮和更早的内容。敏感信息检测有局限，处理敏感对话时建议关闭预测。
 - 打字、粘贴、切换模型或开始新任务时，插件会取消正在进行的预测，丢弃迟到的结果。提供商仍可能对已开始的计算收费。插件请求最多 192 个输出 token，并将重试次数设为 0，实际支持情况取决于提供商。
+- 每条消息都单独标明说话人。模型参考中文或英文示例，按用户的语言起草请求。对于模型归为普通提议的草稿，插件还会检查常见的中英文推送、发布和部署用语。这个检查可能漏掉其他表达，也可能拦住无风险的请求。
 - 预测请求使用独立缓存标识和固定提示前缀，便于支持缓存的服务复用相邻预测的相同部分。无法保证命中缓存，也不保证与主对话共享缓存。未接受的建议不会写入 Pi 会话历史。
 
 **inline 和 strong** 在主请求中加入说明，让模型随回复输出一条 JSON 注释，例如 `<!--pi-next:{"text":"怎么保留第一行？","role":"user"}-->`。插件在流式显示时隐藏识别到的标记，在 Pi 保存回复前将其移除。如果模型将建议标为助手提议，需要在同一条注释中提供用户版改写。附加内容会消耗本轮 token，也可能影响回复格式或缓存。严格输出任务可使用 smart 或关闭预测。
@@ -69,7 +70,7 @@ pi install git:github.com/tzzs/pi-next-prompt
 | 仅本次试用 | `pi -e git:github.com/tzzs/pi-next-prompt` |
 | 仅安装到当前项目 | `pi install -l git:github.com/tzzs/pi-next-prompt` |
 | 更新 Git 安装 | `pi update git:github.com/tzzs/pi-next-prompt` |
-| 固定使用 0.5.0 | `pi install git:github.com/tzzs/pi-next-prompt@v0.5.0` |
+| 固定使用 0.5.1 | `pi install git:github.com/tzzs/pi-next-prompt@v0.5.1` |
 | 卸载 | `pi remove git:github.com/tzzs/pi-next-prompt` |
 
 也可以下载 [pi-next-prompt.ts](./pi-next-prompt.ts)，在所在目录运行 `pi -e ./pi-next-prompt.ts`，或放入 `~/.pi/agent/extensions/` 长期使用。已下载整个仓库时，可在其上级目录执行 `pi install ./pi-next-prompt`。从单文件切换到 Git 安装前，请将用户或项目扩展目录中的旧副本移出，避免重复加载。

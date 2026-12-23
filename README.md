@@ -54,6 +54,7 @@ For example, `PI_NEXT_PROMPT_MODE=inline pi` starts Pi without additional predic
 - The request contains a prediction instruction and text from up to four completed exchanges on the current branch, capped at 600 characters per user message and 1,200 per answer. Longer messages use the beginning and end. System prompts, hidden reasoning, tool calls, tool results, image blocks and unsent drafts are excluded. Text pasted into a message or quoted in the final reply can still be included.
 - Common secret patterns cause an exchange and older history to be skipped. This check cannot identify every secret. Disable predictions for sensitive conversations.
 - Typing, pasting, changing models or starting another turn cancels pending work. Late results are discarded. A provider may still charge for work already started. The extension asks for up to 192 output tokens and zero retries. Provider support varies.
+- Each speaker's text is quoted separately. The model sees examples in Chinese or English and is asked to use your language. If it labels a draft as routine work, the extension also checks for common English and Chinese terms for pushes, releases and deployments. This extra check can miss other wording or suppress an innocent request.
 - A separate cache identifier and a stable prompt prefix allow reuse between predictions where the provider supports it. Cache hits and reuse of the main chat's context are not guaranteed. Unaccepted suggestions never enter Pi's session history.
 
 **Inline and strong modes** add an instruction to the chat request. The model can append a comment such as `<!--pi-next:{"text":"Show me how to keep the first row.","role":"user"}-->`. The extension hides recognized comments during streaming and removes them before Pi saves the answer. An assistant offer needs a model-supplied user rewrite in the same comment. The extra text uses tokens, and formatting instructions can affect answers or caching. For strict output, use smart mode or turn prediction off.
@@ -67,7 +68,7 @@ The model chooses the wording. The extension checks the response format and filt
 | Try once | `pi -e git:github.com/tzzs/pi-next-prompt` |
 | Install for this project | `pi install -l git:github.com/tzzs/pi-next-prompt` |
 | Update a Git install | `pi update git:github.com/tzzs/pi-next-prompt` |
-| Pin version 0.5.0 | `pi install git:github.com/tzzs/pi-next-prompt@v0.5.0` |
+| Pin version 0.5.1 | `pi install git:github.com/tzzs/pi-next-prompt@v0.5.1` |
 | Remove | `pi remove git:github.com/tzzs/pi-next-prompt` |
 
 For a single-file installation, download [pi-next-prompt.ts](./pi-next-prompt.ts) and run `pi -e ./pi-next-prompt.ts`, or put it in `~/.pi/agent/extensions/`. To load a local checkout, run `pi install ./pi-next-prompt` from its parent directory. Move any old standalone copy out of the user or project extensions directory when switching to a Git install.

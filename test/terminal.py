@@ -122,10 +122,13 @@ def check_smart(proc, server, agent, submit, mode):
             assert body['model'] == ('local-test' if i < 6 else 'small')
             assert not body.get('tools')
             assert [m['role'] for m in messages] == ['system', 'user']
-            log = messages[-1]['content'].splitlines()[:-1]
+            lines = messages[-1]['content'].splitlines()
+            assert lines[-1] == "Output:"
+            log = lines[:-1]
             assert len(log) == i
-            assert json.loads(log[-1]) == {'assistant': REPLY + str(i - 1)}
-            assert json.loads(log[0]) == {'user': '请添加解析函数'}
+            assert [line.partition(': ')[0] for line in log] == ['Human', 'Assistant'] * (i // 2)
+            assert json.loads(log[-1].partition(': ')[2]) == REPLY + str(i - 1)
+            assert json.loads(log[0].partition(': ')[2]) == '请添加解析函数'
             assert REQUEST not in str(messages)
     files = list((agent / 'sessions').rglob('*.jsonl'))
     assert len(files) == 1
