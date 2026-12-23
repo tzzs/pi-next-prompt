@@ -3,12 +3,12 @@ import { CURSOR_MARKER, matchesKey, renderFakeCursor, visibleWidth, wrapTextWith
 
 const MARKER = "<!--pi-next:";
 const HEADER = /<!--[ \t]*pi-next[ \t]*[:：]/i;
-const INSTRUCTION = `Answer normally. After each conversational answer append one final line in the format ${MARKER}...--> with a predicted USER follow-up in their language, at most 80 characters. No secrets, decisions, consent or commands. Omit for tool calls and strict-format requests.`;
+const INSTRUCTION = `Answer normally. After each conversational answer append one final line in the format ${MARKER}...--> with the exact request or question the USER would type next to the assistant. Write this line in the user's voice and language, at most 80 characters. No assistant offers, role labels, secrets, decisions, consent or commands. Omit for tool calls and strict-format requests.`;
 
 function reminder(prompt: string) {
   return /\p{Script=Han}/u.test(prompt)
-    ? `\n\n[Pi 输入框] 回答后，请预测我的下一句追问，放在最后一行。严格遵守以下格式：\n你的回答\n${MARKER}我的追问-->`
-    : `\n\n[Pi input hint] Write two parts in this format:\nYour normal answer\n${MARKER}my follow-up question-->\nReplace "my follow-up question" with a short, specific question I could ask next.`;
+    ? `\n\n[Pi 输入框] 回答后，请预测我会发给你的下一句话，放在最后一行。该行用用户口吻向助手提问或提出请求。严格遵守以下格式：\n你的回答\n${MARKER}我的追问-->`
+    : `\n\n[Pi input hint] Write two parts in this format:\nYour normal answer\n${MARKER}my follow-up question-->\nReplace "my follow-up question" with a request or question I could send you next. Only inside the comment, write as the user addressing the assistant.`;
 }
 
 const SENSITIVE = /-----BEGIN [\w ]*PRIVATE KEY-----|\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[\w-]{12,}|\bBearer\s+\S+|(?:api[_-]?key|password|access[_-]?token|密钥|密码)["']?\s*[:=：]\s*\S/i;
@@ -19,8 +19,18 @@ function candidate(raw: string): string {
       [...text].length > 80 || SENSITIVE.test(text)) return "";
   // Model output is untrusted, including terminal escapes and bidi overrides.
   if (/[\p{Cc}\p{Zl}\p{Zp}\u200b\u202a-\u202e\u2066-\u2069\ufeff]/u.test(text)) return "";
-  if (/^(?:SKIP\b|NONE\b|[!/@`]|(?:user|assistant|用户|助手|建议)\s*[:：])/i.test(text)) return "";
+  if (/^(?:SKIP\b|NONE\b|[!/@`]|(?:user|assistant|agent|用户|助手|建议)\s*[:：])/i.test(text)) return "";
   return text;
+}
+
+// Drop clear assistant offers. Rewriting them as requests could imply user consent.
+function soundsLikeAssistant(text: string): boolean {
+  return /^[你您]?(?:是否)?(?:要不要|要不|需不需要|需要|希望|想让|要)我(?!们|提供|上传|贴出)/.test(text)
+    || /^我(?:可以|能|来|会|将)(?:继续|再)?(?:帮|为|替)[你您]/.test(text)
+    || /^如果[你您](?:愿意|需要|想)[，, ]*我(?:可以|能|来|会|将)/.test(text)
+    || /^(?:(?:would you like|do you (?:want|need)) me to|shall I|let me(?! know)|how can I help you)\b/i.test(text)
+    || /^(?:if you(?:['’]d like| want),? I (?:can|could)|I (?:can|could) (?:help you|.* for you))\b/i.test(text)
+    || /^(?:用户(?:可能|接下来|想要)|the user (?:might|may|wants)\b)/i.test(text);
 }
 
 // Some models put the comment right after the final punctuation, or on the
@@ -248,8 +258,13 @@ export default function nextPrompt(pi: ExtensionAPI) {
     } else if (enabled && complete && hasBody) {
       if (footer.raw === undefined) status = "上轮预测标记不完整";
       else {
-        pending = candidate(footer.raw);
-        status = pending ? "上轮已生成建议" : "上轮建议被过滤";
+        const text = candidate(footer.raw);
+        if (!text) status = "上轮建议被过滤";
+        else if (soundsLikeAssistant(text)) status = "上轮建议像助手发言，已过滤";
+        else {
+          pending = text;
+          status = "上轮已生成建议";
+        }
       }
     }
     if (body) content[index] = { ...block, text: body };

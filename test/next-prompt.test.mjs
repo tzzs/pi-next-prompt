@@ -69,6 +69,7 @@ test("one stable instruction, original sections and forced prompts preserved", (
   const opts = { sections: { other: "keep" } };
   const instruction = h.begin({ systemPromptOptions: opts });
   assert.match(instruction, /<!--pi-next:/);
+  assert.match(instruction, /user.+to the assistant/i);
   assert.equal(opts.sections.other, "keep");
   assert.equal(h.begin(), instruction);
   assert.equal(h.begin({ systemPromptOptions: { forceSystemPrompt: "base" } }), "base\n\n" + instruction);
@@ -130,6 +131,50 @@ test("Esc, typing and Enter cannot submit an unaccepted ghost", () => {
     assert.equal(h.editor.getText(), key === "好" ? "好" : "");
     assert.equal(h.visible(), false);
     assert.ok(h.submissions.every(text => text === ""));
+  }
+});
+
+test("assistant offers are removed from history and never become user drafts", async () => {
+  for (const mode of ["on", "strong"]) {
+    const h = setup();
+    await h.command(mode);
+    for (const offer of [
+      "要不要我等修复提交后再跑一遍测试？", "需要我帮你更新文档吗？", "你希望我继续吗？",
+      "“我可以帮你检查日志。”", "如果你愿意，我可以继续排查。", "用户可能想知道测试结果。",
+      "Would you like me to run the tests?", "Do you want me to continue?",
+      "Shall I fix this?", "I can run the tests for you.", "If you'd like, I can run it.",
+      "The user might ask for logs.",
+    ]) {
+      h.begin();
+      const raw = answer + "\n" + tag(offer);
+      assert.equal(h.stream(raw), answer);
+      assert.deepEqual(h.finish(assistant(raw)), assistant(answer));
+      h.settle();
+      assert.equal(h.visible(), false, offer);
+      h.editor.handleInput("\t");
+      assert.equal(h.editor.getText(), "");
+      await h.command("");
+      assert.match(h.notifications.at(-1), /像助手发言/);
+    }
+    assert.deepEqual(h.submissions, []);
+  }
+});
+
+test("user requests and questions keep their wording through Tab and Enter", () => {
+  for (const prompt of [
+    "等修复提交后，帮我再跑一遍测试。", "你能帮我检查一下吗？", "我应该怎么验证？",
+    "需要我提供哪些日志？", "需要我们改配置吗？", "可以直接跑测试吗？",
+    "Can you run the tests for me?", "How can I reproduce this?", "Should I update Pi?",
+    "Let me know when the tests finish.",
+  ]) {
+    const h = setup();
+    h.reply(assistant(answer + "\n" + tag(prompt)));
+    assert.ok(h.visible(), prompt);
+    h.editor.handleInput("\t");
+    assert.equal(h.editor.getText(), prompt);
+    assert.deepEqual(h.submissions, []);
+    h.editor.handleInput("\r");
+    assert.deepEqual(h.submissions, [prompt]);
   }
 });
 
@@ -329,11 +374,13 @@ test("strong mode only appends a temporary hint to the latest eligible user turn
   assert.equal(changed[0], messages[0]);
   assert.deepEqual(changed[1].content.slice(0, -1), user.content);
   assert.match(changed[1].content.at(-1).text, /<!--pi-next:/);
+  assert.match(changed[1].content.at(-1).text, /用户.*助手/);
   assert.equal(send(changed), undefined);
   assert.equal(send([...messages, { role: "toolResult", content: [] }]), undefined);
   assert.equal(send([{ role: "user", content: "password=example" }]), undefined);
   const en = send([{ role: "user", content: "Why?" }]);
   assert.match(en[0].content.at(-1).text, /<!--pi-next:/);
+  assert.match(en[0].content.at(-1).text, /user.*assistant/i);
   h.settle();
   assert.equal(send(), undefined);
   h.begin({ prompt: "密码：example" });
