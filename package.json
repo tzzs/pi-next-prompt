@@ -1,9 +1,9 @@
 {
   "name": "pi-next-prompt",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "private": true,
   "license": "MIT",
-  "description": "Suggest your next message after a Pi reply. Use background prediction or inline mode, then press Tab or Right Arrow to edit.",
+  "description": "Suggest your next message and recap your Pi session. Press Tab or Right Arrow to edit a suggestion, or run /recap to catch up.",
   "type": "module",
   "pi": {
     "extensions": [
@@ -25,7 +25,8 @@
     "pi-package",
     "pi-extension",
     "pi-coding-agent",
-    "prompt-suggestions"
+    "prompt-suggestions",
+    "session-recap"
   ],
   "repository": {
     "type": "git",

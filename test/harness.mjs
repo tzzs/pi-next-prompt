@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { getKeybindings } from "@earendil-works/pi-tui";
 import install from "../pi-next-prompt.ts";
 
-for (const key of ["PI_NEXT_PROMPT_MODE", "PI_NEXT_PROMPT_MODEL", "PI_NEXT_PROMPT_TIMEOUT_MS"]) delete process.env[key];
+for (const key of ["PI_NEXT_PROMPT_MODE", "PI_NEXT_PROMPT_MODEL", "PI_NEXT_PROMPT_TIMEOUT_MS", "PI_NEXT_PROMPT_RECAP", "PI_NEXT_PROMPT_CACHE"]) delete process.env[key];
 
 const answer = "已添加解析函数。";
 const suggestion = "给解析函数补上单元测试，覆盖空字符串。";
@@ -20,7 +20,8 @@ function assistant(text, stopReason = "stop") {
 
 function harness({ mode = "tui", otherEditor = false, preset, modelRegistry, sessionManager } = {}) {
   const hooks = {}, commands = {}, submissions = [], notifications = [];
-  let editor, transform, editorFactory;
+  let editor, transform, editorFactory, terminalInput;
+  const widgets = new Map(), writes = [];
   install({
     on: (name, fn) => { hooks[name] = fn; },
     registerCommand: (name, cmd) => { commands[name] = cmd; },
@@ -34,10 +35,15 @@ function harness({ mode = "tui", otherEditor = false, preset, modelRegistry, ses
     model: { provider: "local", id: "stub" }, sessionManager,
     get modelRegistry() { return modelRegistry ?? assert.fail("Inline must not call a model"); },
     ui: {
+      onTerminalInput(fn) {
+        terminalInput = fn;
+        return () => { terminalInput = undefined; };
+      },
+      setWidget: (key, lines) => lines ? widgets.set(key, lines) : widgets.delete(key),
       getEditorComponent: () => otherEditor ? () => {} : editorFactory,
       setEditorComponent(factory) {
         editorFactory = factory;
-        const tui = { terminal: { rows: 25, columns: 80 }, requestRender() {} };
+        const tui = { mode: "regular", terminal: { rows: 25, columns: 80, write: data => writes.push(data) }, requestRender() {} };
         editor = factory(tui, { borderColor: x => x }, getKeybindings());
         editor.focused = true;
         editor.onSubmit = text => submissions.push(text);
@@ -68,6 +74,8 @@ function harness({ mode = "tui", otherEditor = false, preset, modelRegistry, ses
     return result;
   }
   return { editor, ctx, emit, begin, finish, settle, reply, submissions, notifications,
+    widgets, writes, terminal: data => terminalInput?.(data),
+    recap: (arg = "") => commands.recap.handler(arg, ctx),
     stream: (text, isStreaming = true) => transform(text, { isStreaming }),
     command: arg => commands.predict.handler(arg, ctx),
     complete: prefix => commands.predict.getArgumentCompletions(prefix),
