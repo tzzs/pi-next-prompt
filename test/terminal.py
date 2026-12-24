@@ -278,10 +278,13 @@ class AnthropicMock(BaseHTTPRequestHandler):
         self.server.requests.append(body)
         n = len(self.server.requests)
         recap = 'The user is returning.' in str(body['messages'][-1])
-        answer = '先补上空值测试。' if recap else REPLY + str(n)
+        answer = ('先补上空值测试。' if recap else REPLY) + str(n)
         instant = '"recap"' in str(body['messages'][-1])
         predict = 'Predict the human' in str(body['messages'][-1]) or instant
         if instant:
+            if hasattr(self.server, 'dispatched'):
+                self.server.dispatched.set()
+                self.server.resume.wait(timeout=6)
             answer = json.dumps({'reply': 'result', 'user': SUGGESTION, 'recap': SUMMARY + str(n)}, ensure_ascii=False)
         elif predict:
             answer = json.dumps({'reply': 'result', 'user': SUGGESTION}, ensure_ascii=False)
@@ -315,7 +318,8 @@ def check_recap(mode, automatic=False):
         (agent / 'models.json').write_text(json.dumps(config))
         env = dict(os.environ, PI_CODING_AGENT_DIR=directory, PI_OFFLINE='1', TERM='xterm-256color',
                    HOME=directory, PI_CODING_AGENT_SESSION_DIR=str(agent / 'sessions'),
-                   PI_NEXT_PROMPT_MODE='off', PI_NEXT_PROMPT_RECAP='1')
+                   PI_NEXT_PROMPT_MODE='off', PI_NEXT_PROMPT_RECAP='1',
+                   PI_NEXT_PROMPT_MODEL='current', PI_NEXT_PROMPT_CACHE='0')
         args = ['--no-approve', '--no-extensions', '--tools', 'read', '--no-skills', '--no-mcp',
                 '--tui-mode', mode, '--model', 'mock/local-test', '-e', './pi-next-prompt.ts']
         proc = pexpect.spawn(str(ROOT / 'node_modules/.bin/pi'), args, encoding='utf-8', timeout=12,
@@ -396,7 +400,65 @@ def check_recap(mode, automatic=False):
             assert SUMMARY not in str(server.requests[9:])
             history = sessions[0].read_text()
             assert SUGGESTION in history and SUMMARY not in history
-            print(mode, 'automatic' if automatic else 'manual', 'recap + smart OK: same prefix, instant pair, clean history', flush=True)
+            # Dismiss the widget, then request it again on the same session leaf.
+            # Two instant pairs, one standalone recap and one prediction cost four calls.
+            submit('/predict')
+            proc.expect_exact('额外请求 4 次')
+            submit('/recap')
+            proc.expect_exact(SUMMARY + '11')
+            assert len(server.requests) == 11
+            submit('/recap refresh')
+            proc.expect_exact('先补上空值测试。12')
+            assert len(server.requests) == 12
+            refresh = server.requests[-1]
+            assert refresh['model'] == main['model']
+            assert 'The user is returning.' in str(refresh['messages'][-1])
+            assert SUMMARY not in str(refresh)
+            submit('/predict')
+            proc.expect_exact('额外请求 5 次')
+            submit('/recap')
+            proc.expect_exact('先补上空值测试。12')
+            assert len(server.requests) == 12
+            assert '先补上空值测试' not in sessions[0].read_text()
+
+            settings = agent / 'pi-next-prompt.json'
+            assert not settings.exists()
+            submit('/predict save')
+            proc.expect_exact('配置已保存')
+            expected = {'mode': 'smart', 'model': 'current', 'cache': True, 'recap': 'instant'}
+            assert json.loads(settings.read_text()) == expected
+            submit('/recap away')
+            proc.expect_exact('离开后回顾已开启')
+            assert json.loads(settings.read_text()) == expected
+            submit('/recap off')
+            proc.expect_exact('自动回顾已关闭')
+            submit('/recap on')
+            proc.expect_exact('回顾已开启')
+            submit('/predict save')
+            proc.expect_exact('配置已保存')
+            assert json.loads(settings.read_text()) == {**expected, 'recap': 'away'}
+            submit('/predict reset')
+            proc.expect_exact('配置已重置')
+            assert not settings.exists()
+            assert len(server.requests) == 12
+            # The slash and command text pass through the actual editor before the handler.
+            submit('/predict smart')
+            proc.expect_exact('下一句预测已开启')
+            submit('/predict cache on')
+            proc.expect_exact('主会话缓存复用已开启')
+            submit('/recap instant')
+            proc.expect_exact('即时回顾已开启')
+            server.dispatched, server.resume = threading.Event(), threading.Event()
+            submit('再试一次')
+            proc.expect_exact(REPLY + '13')
+            assert server.dispatched.wait(timeout=4)
+            submit('/recap')
+            time.sleep(0.3)
+            server.resume.set()
+            proc.expect_exact(SUMMARY + '14')
+            assert len(server.requests) == 14
+            print(mode, 'automatic' if automatic else 'manual',
+                  'recap + smart OK: prefix, instant pair, clean history, redisplay, refresh, settings, in-flight join', flush=True)
         finally:
             proc.close(force=True)
             server.shutdown()
