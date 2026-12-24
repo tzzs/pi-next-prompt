@@ -267,7 +267,119 @@ def check(mode, smart=False):
             server.shutdown()
 
 
+
+class AnthropicMock(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.server.requests.append(body)
+        n = len(self.server.requests)
+        recap = 'The user is returning.' in str(body['messages'][-1])
+        answer = '先补上空值测试。' if recap else REPLY + str(n)
+        predict = 'Predict the human' in str(body['messages'][-1])
+        if predict:
+            answer = json.dumps({'reply': 'result', 'user': SUGGESTION}, ensure_ascii=False)
+        usage = dict(input_tokens=30, output_tokens=1, cache_read_input_tokens=5000 if recap or predict else 0,
+                     cache_creation_input_tokens=0 if recap or predict else 5000)
+        msg = dict(id=f'msg_{n}', type='message', role='assistant', model=body['model'],
+                   content=[], stop_reason=None, stop_sequence=None, usage=usage)
+        events = [
+            dict(type='message_start', message=msg),
+            dict(type='content_block_start', index=0, content_block=dict(type='text', text='')),
+            dict(type='content_block_delta', index=0, delta=dict(type='text_delta', text=answer)),
+            dict(type='content_block_stop', index=0),
+            dict(type='message_delta', delta=dict(stop_reason='end_turn', stop_sequence=None), usage=dict(output_tokens=8)),
+            dict(type='message_stop'),
+        ]
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        for event in events:
+            self.wfile.write((f"event: {event['type']}\ndata: {json.dumps(event)}\n\n").encode())
+
+
+def check_recap(mode, automatic=False):
+    with TemporaryDirectory() as directory, ThreadingHTTPServer(('127.0.0.1', 0), AnthropicMock) as server:
+        server.requests = []
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        agent = Path(directory)
+        (agent / 'pi-next-prompt.ts').write_bytes((ROOT / 'pi-next-prompt.ts').read_bytes())
+        config = {'providers': {'mock': {'baseUrl': f'http://127.0.0.1:{server.server_port}',
+                  'api': 'anthropic-messages', 'apiKey': 'demo', 'models': [{'id': 'local-test'}]}}}
+        (agent / 'models.json').write_text(json.dumps(config))
+        env = dict(os.environ, PI_CODING_AGENT_DIR=directory, PI_OFFLINE='1', TERM='xterm-256color',
+                   HOME=directory, PI_CODING_AGENT_SESSION_DIR=str(agent / 'sessions'),
+                   PI_NEXT_PROMPT_MODE='off', PI_NEXT_PROMPT_RECAP='1')
+        args = ['--no-approve', '--no-extensions', '--tools', 'read', '--no-skills', '--no-mcp',
+                '--tui-mode', mode, '--model', 'mock/local-test', '-e', './pi-next-prompt.ts']
+        proc = pexpect.spawn(str(ROOT / 'node_modules/.bin/pi'), args, encoding='utf-8', timeout=12,
+                             env=env, dimensions=(33, 90), cwd=directory)
+
+        def submit(text):
+            proc.send(text)
+            time.sleep(0.16)
+            proc.send('\r')
+
+        try:
+            proc.expect_exact('pi-next-prompt.ts')
+            time.sleep(0.4)
+            for i in range(1, 4):
+                submit('请检查解析函数 ' + str(i))
+                proc.expect_exact(REPLY + str(i))
+                time.sleep(0.4)
+            if automatic:
+                proc.send('\x1b[O')
+                proc.expect_exact('先补上空值测试。', timeout=195)
+                proc.send('\x1b[I')
+            else:
+                submit('/recap')
+                proc.expect_exact('先补上空值测试。')
+            assert len(server.requests) == 4
+            main, recap = server.requests[-2:]
+            assert main['tools'] and main['tools'] == recap['tools']
+            assert main['model'] == recap['model'] and main['system'] == recap['system']
+            assert recap['messages'][:-2] == main['messages']
+            assert recap['messages'][-2] == {'role': 'assistant', 'content': REPLY + '3'}
+            assert recap['messages'][-1]['role'] == 'user'
+            assert 'cache_control' in str(main['messages'][-1])
+            assert 'cache_control' not in str(recap['messages'][-2:])
+            submit('/recap status')
+            proc.expect_exact('缓存读取 5000 tokens')
+            submit('继续测试')
+            proc.expect_exact(REPLY + '5')
+            assert '先补上空值测试' not in str(server.requests[-1])
+            sessions = list((agent / 'sessions').rglob('*.jsonl'))
+            assert len(sessions) == 1 and '先补上空值测试' not in sessions[0].read_text()
+            submit('/recap off')
+            proc.expect_exact('自动回顾已关闭')
+            submit('/predict on')
+            proc.expect_exact('下一句预测已开启')
+            submit('/predict cache on')
+            proc.expect_exact('主会话缓存复用已开启')
+            submit('再检查一次')
+            proc.expect_exact('[Tab/→]')
+            assert SUGGESTION in proc.before
+            assert len(server.requests) == 7
+            main, smart = server.requests[-2:]
+            for key in ('system', 'tools', 'model'):
+                assert main[key] == smart[key]
+            assert main['messages'] == smart['messages'][:-2]
+            assert smart['messages'][-2] == {'role': 'assistant', 'content': REPLY + '6'}
+            assert 'cache_control' not in str(smart['messages'][-2:])
+            assert 'Predict the human' in smart['messages'][-1]['content']
+            assert SUGGESTION not in sessions[0].read_text()
+            print(mode, 'automatic' if automatic else 'manual', 'recap + smart OK: same prefix and tools, clean history', flush=True)
+        finally:
+            proc.close(force=True)
+            server.shutdown()
+
+
 if __name__ == '__main__':
+    wait_for_blur = os.environ.get('TEST_AUTO_RECAP') == '1'
+    check_recap('regular', wait_for_blur)
+    check_recap('fullscreen', wait_for_blur)
     check('regular', smart=True)
     check('fullscreen', smart=True)
     check('regular')

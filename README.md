@@ -1,8 +1,8 @@
-# Pi Next Prompt
+# Pi Next Prompt · Suggestions and session recaps
 
 **English** · [简体中文](./README.zh-CN.md)
 
-Pi Next Prompt suggests your next message in the [Pi coding agent](https://pi.dev/) terminal. After Pi finishes a reply, a suggestion can appear in gray in the empty editor. Press **Tab** or **→** to accept it, edit the draft, then press **Enter** to send. Press **Esc** or start typing to dismiss it.
+Pi Next Prompt suggests your next message in the [Pi coding agent](https://pi.dev/) terminal. After Pi finishes a reply, a suggestion can appear in gray in the empty editor. Press **Tab** or **→** to accept it, edit the draft, then press **Enter** to send. Press **Esc** or start typing to dismiss it. Returning after a break? Run **`/recap`** to see the goal, current progress and next step.
 
 ```sh
 pi install git:github.com/tzzs/pi-next-prompt
@@ -43,19 +43,44 @@ To change startup defaults, set environment variables before launching Pi.
 | --- | --- | --- |
 | `PI_NEXT_PROMPT_MODE` | `smart` | `smart`, `inline`, `strong`, `off` |
 | `PI_NEXT_PROMPT_MODEL` | `current` | `current` or `provider/model-id`, including IDs with slashes |
-| `PI_NEXT_PROMPT_TIMEOUT_MS` | `15000` | 1000–120000 milliseconds, including the initial delay |
+| `PI_NEXT_PROMPT_CACHE` | `0` | `1` allows Smart to reuse the main request prefix |
+| `PI_NEXT_PROMPT_RECAP` | `0` | `1` enables automatic recaps and prefix reuse for recaps |
+| `PI_NEXT_PROMPT_TIMEOUT_MS` | `15000` | 1000–120000 milliseconds per prediction or recap, including the initial prediction delay |
 
 For example, `PI_NEXT_PROMPT_MODE=inline pi` starts Pi without additional prediction requests. The legacy `PI_PREDICT_MODEL` variable remains ignored.
 
+## Session recaps
+
+| Command | Behavior |
+| --- | --- |
+| `/recap` | Ask the chat model for one or two sentences above the editor, up to 400 characters. |
+| `/recap on` | Enable automatic recaps starting with your next turn. Off by default. |
+| `/recap off` | Cancel the recap and disable automatic requests. Manual recaps remain available. |
+| `/recap status` | Check the setting, last status and reported cache reads when available. |
+
+Each recap can incur one extra model request. It stays outside your draft and session history. Typing or starting a new turn clears it. You can use recaps independently of suggestions, even with `/predict off`.
+
+Automatic recaps require three usable exchanges on the current branch, at least three minutes since the last completed turn, an unfocused terminal, an empty editor, an idle session and an eligible cached request. At most one automatic recap runs per turn. Returning to the terminal cancels an unfinished automatic request. Use `/recap` if your terminal doesn't report focus changes.
+
+## Reuse the main prompt cache
+
+Run `/predict cache on` to try prefix reuse in Smart mode with `/predict model current`. Run `/predict cache off` to restore short requests. Check the setting with `/predict cache` and the last request path and reported cache reads with `/predict`. Recaps have their own opt-in through `/recap on`. Both switches default to off.
+
+- Reuse currently requires Pi's `anthropic-messages` API, a message cache breakpoint and reported cache reads or writes. The session, branch, model, provider and endpoint must still match. The extension skips reuse past 90% of the expected cache lifetime, for detected secret patterns, server-side tools or fixed thinking budgets.
+- **Enabling reuse temporarily holds the main request prefix in memory and can resend it to the same model.** It can contain system instructions, tool definitions, prior tool results, thinking blocks and images. The extension keeps Pi's original cache breakpoint and appends the latest answer text and a temporary instruction. It never executes returned tool calls. Leave both switches off for sensitive work.
+- Background requests do not rerun other extensions' `before_provider_request` hooks. A filter that loads after Pi Next Prompt can redact the main request too late to change the captured prefix. If you rely on outbound redaction, leave sharing off and avoid sending sensitive text through Smart or manual recaps.
+- Without an eligible prefix, Smart and manual recaps use visible text from up to four recent exchanges. An explicitly selected prediction model always uses this short request. Automatic recaps skip the turn. A failed request never triggers a second attempt with a shorter transcript.
+- A hit can refresh the matched prefix's lifetime. The provider determines actual hits and cost. Reading a long cached prefix can cost more than sending a short excerpt, and a miss can incur full input charges. The extension leaves [Pi's cache warming](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md#model-and-thinking) unchanged and never runs a periodic keep-alive loop.
+
 ## What gets sent
 
-**Smart mode** leaves your main system prompt, user message, streamed answer and saved reply unchanged. After a successful turn it waits 180 ms and checks the editor and session again. It then asks Pi's model registry for one short completion with no tools. In that single request the model classifies the reply and predicts a specific follow-up in your language and style. A reply marked as a decision or a closed exchange never supplies a draft. For a routine offer, the model is asked to write a user request preserving timing and conditions.
+**Smart mode** leaves your main system prompt, user message, streamed answer and saved reply unchanged. After a successful turn it waits 180 ms and checks the editor and session again. It then asks Pi's model registry for one short completion. In that single request the model classifies the reply and predicts a specific follow-up in your language and style. A reply marked as a decision or a closed exchange never supplies a draft. For a routine offer, the model is asked to write a user request preserving timing and conditions.
 
-- The request contains a prediction instruction and text from up to four completed exchanges on the current branch, capped at 600 characters per user message and 1,200 per answer. Longer messages use the beginning and end. System prompts, hidden reasoning, tool calls, tool results, image blocks and unsent drafts are excluded. Text pasted into a message or quoted in the final reply can still be included.
+- The default short request contains a prediction instruction and text from up to four completed exchanges on the current branch, capped at 600 characters per user message and 1,200 per answer. Longer messages use the beginning and end. System prompts, hidden reasoning, tool calls, tool results, image blocks and unsent drafts are excluded. Text pasted into a message or quoted in the final reply can still be included.
 - Common secret patterns cause an exchange and older history to be skipped. This check cannot identify every secret. Disable predictions for sensitive conversations.
 - Typing, pasting, changing models or starting another turn cancels pending work. Late results are discarded. A provider may still charge for work already started. The extension asks for up to 192 output tokens and zero retries. Provider support varies.
 - Each speaker's text is quoted separately. The model sees examples in Chinese or English and is asked to use your language. If it labels a draft as routine work, the extension also checks for common English and Chinese terms for pushes, releases and deployments. This extra check can miss other wording or suppress an innocent request.
-- A separate cache identifier and a stable prompt prefix allow reuse between predictions where the provider supports it. Cache hits and reuse of the main chat's context are not guaranteed. Unaccepted suggestions never enter Pi's session history.
+- Short predictions use a separate cache identifier and a stable prompt prefix to allow reuse between predictions where the provider supports it. Unaccepted suggestions never enter Pi's session history.
 
 **Inline and strong modes** add an instruction to the chat request. The model can append a comment such as `<!--pi-next:{"text":"Show me how to keep the first row.","role":"user"}-->`. The extension hides recognized comments during streaming and removes them before Pi saves the answer. An assistant offer needs a model-supplied user rewrite in the same comment. The extra text uses tokens, and formatting instructions can affect answers or caching. For strict output, use smart mode or turn prediction off.
 
@@ -68,7 +93,7 @@ The model chooses the wording. The extension checks the response format and filt
 | Try once | `pi -e git:github.com/tzzs/pi-next-prompt` |
 | Install for this project | `pi install -l git:github.com/tzzs/pi-next-prompt` |
 | Update a Git install | `pi update git:github.com/tzzs/pi-next-prompt` |
-| Pin version 0.5.1 | `pi install git:github.com/tzzs/pi-next-prompt@v0.5.1` |
+| Pin version 0.6.0 | `pi install git:github.com/tzzs/pi-next-prompt@v0.6.0` |
 | Remove | `pi remove git:github.com/tzzs/pi-next-prompt` |
 
 For a single-file installation, download [pi-next-prompt.ts](./pi-next-prompt.ts) and run `pi -e ./pi-next-prompt.ts`, or put it in `~/.pi/agent/extensions/`. To load a local checkout, run `pi install ./pi-next-prompt` from its parent directory. Move any old standalone copy out of the user or project extensions directory when switching to a Git install.
@@ -90,7 +115,7 @@ npm run check
 npm test
 ```
 
-On Unix with Python 3 and `pexpect`, run `npm run test:terminal`. This drives real Pi terminals in both layouts against a local mock provider and checks requests, cancellation, keyboard controls and saved messages. No live API key is needed.
+On Unix with Python 3 and `pexpect`, run `npm run test:terminal`. This drives real Pi terminals in both layouts against a local mock provider and checks cache breakpoints, request counts, cancellation, keyboard controls and saved messages. No live API key is needed. Run `TEST_AUTO_RECAP=1 npm run test:terminal` for the automatic recap check, which waits three minutes in each terminal mode.
 
 [Issues](https://github.com/tzzs/pi-next-prompt/issues) · [Issue labels](https://github.com/tzzs/pi-next-prompt/labels) · [Pi extension API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) · [Changelog](./CHANGELOG.md) · [MIT License](./LICENSE)
 
