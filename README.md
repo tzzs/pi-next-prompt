@@ -8,7 +8,7 @@ Pi Next Prompt suggests your next message in the [Pi coding agent](https://pi.de
 pi install git:github.com/tzzs/pi-next-prompt
 ```
 
-**Smart mode is on by default.** It can make **one additional, potentially billable model request** per completed turn. Use `/predict inline` for suggestions in the existing request or `/predict off` to disable them.
+**Smart mode is on by default.** It can make **one additional, potentially billable model request** per completed turn. Run `/recap instant` to get a recap and a suggestion from that same request. Use `/predict inline` for suggestions in the existing request or `/predict off` to disable them.
 
 ![Right Arrow accepts the suggestion to ask how to keep the first CSV row. The user adds “Use Python.” and presses Enter to send. Esc dismisses the next suggestion.](./assets/demo.gif)
 
@@ -35,7 +35,7 @@ Run `/predict` for the mode and last result. In smart mode it also shows the mod
 
 ### Use a separate model
 
-`/predict model` shows the current prediction target. Type `/predict model ` followed by a provider and model ID from Pi. For instance, if Pi has a provider named `local` with a model named `small`, use `/predict model local/small`. Use `/predict model current` to follow the chat model again. This setting affects only smart predictions. Selecting a model on another provider sends that provider the recent text described below. An unavailable selection skips prediction without falling back to another model.
+`/predict model` shows the current prediction target. Type `/predict model ` followed by a provider and model ID from Pi. For instance, if Pi has a provider named `local` with a model named `small`, use `/predict model local/small`. Use `/predict model current` to follow the chat model again. This setting applies to Smart predictions and instant recaps. Selecting a model on another provider sends that provider the recent text described below. An unavailable selection skips the request without falling back to another model.
 
 To change startup defaults, set environment variables before launching Pi.
 
@@ -44,7 +44,7 @@ To change startup defaults, set environment variables before launching Pi.
 | `PI_NEXT_PROMPT_MODE` | `smart` | `smart`, `inline`, `strong`, `off` |
 | `PI_NEXT_PROMPT_MODEL` | `current` | `current` or `provider/model-id`, including IDs with slashes |
 | `PI_NEXT_PROMPT_CACHE` | `0` | `1` allows Smart to reuse the main request prefix |
-| `PI_NEXT_PROMPT_RECAP` | `0` | `1` enables automatic recaps and prefix reuse for recaps |
+| `PI_NEXT_PROMPT_RECAP` | `0` | `0` for manual only, `1` for away recaps, `instant` for recaps with Smart predictions |
 | `PI_NEXT_PROMPT_TIMEOUT_MS` | `15000` | 1000–120000 milliseconds per prediction or recap, including the initial prediction delay |
 
 For example, `PI_NEXT_PROMPT_MODE=inline pi` starts Pi without additional prediction requests. The legacy `PI_PREDICT_MODEL` variable remains ignored.
@@ -54,22 +54,25 @@ For example, `PI_NEXT_PROMPT_MODE=inline pi` starts Pi without additional predic
 | Command | Behavior |
 | --- | --- |
 | `/recap` | Ask the chat model for one or two sentences above the editor, up to 400 characters. |
-| `/recap on` | Enable automatic recaps starting with your next turn. Off by default. |
-| `/recap off` | Cancel the recap and disable automatic requests. Manual recaps remain available. |
+| `/recap instant` | Generate a recap alongside each eligible Smart prediction. |
+| `/recap on` | Switch to away recaps starting with your next turn. |
+| `/recap off` | Disable automatic recaps. Manual recaps remain available. This is the default. |
 | `/recap status` | Check the setting, last status and reported cache reads when available. |
 
-Each recap can incur one extra model request. It stays outside your draft and session history. Typing or starting a new turn clears it. You can use recaps independently of suggestions, even with `/predict off`.
+**Instant recaps** start with the first eligible reply. Smart asks for a recap and a suggestion in the same background request as soon as the reply finishes. It checks each result separately, so a recap can appear even when there's no safe suggestion. This mode schedules no further request when you switch away. Switching to inline, strong or off pauses instant recaps until you return to Smart.
 
-Automatic recaps require three usable exchanges on the current branch, at least three minutes since the last completed turn, an unfocused terminal, an empty editor, an idle session and an eligible cached request. At most one automatic recap runs per turn. Returning to the terminal cancels an unfinished automatic request. Use `/recap` if your terminal doesn't report focus changes.
+**Away recaps** require three usable exchanges on the current branch, at least three minutes since the last completed turn, an unfocused terminal, an empty editor, an idle session and an eligible cached request. At most one away recap runs per turn. Returning to the terminal cancels an unfinished away request. Manual and away recaps work even with `/predict off` and can each incur one extra model request.
+
+Recaps stay above the editor and out of session history. **Tab** or **→** accepts only the suggestion. Typing or starting a new turn clears the recap.
 
 ## Reuse the main prompt cache
 
-Run `/predict cache on` to try prefix reuse in Smart mode with `/predict model current`. Run `/predict cache off` to restore short requests. Check the setting with `/predict cache` and the last request path and reported cache reads with `/predict`. Recaps have their own opt-in through `/recap on`. Both switches default to off.
+Run `/predict cache on` to try prefix reuse in Smart mode with `/predict model current`. Instant recaps follow this same setting. Run `/predict cache off` to restore short requests. Check the setting with `/predict cache` and the last request path and reported cache reads with `/predict`. The separate `/recap on` setting allows prefix reuse for away and manual recaps. Both switches default to off.
 
 - Reuse currently requires Pi's `anthropic-messages` API, a message cache breakpoint and reported cache reads or writes. The session, branch, model, provider and endpoint must still match. The extension skips reuse past 90% of the expected cache lifetime, for detected secret patterns, server-side tools or fixed thinking budgets.
 - **Enabling reuse temporarily holds the main request prefix in memory and can resend it to the same model.** It can contain system instructions, tool definitions, prior tool results, thinking blocks and images. The extension keeps Pi's original cache breakpoint and appends the latest answer text and a temporary instruction. It never executes returned tool calls. Leave both switches off for sensitive work.
 - Background requests do not rerun other extensions' `before_provider_request` hooks. A filter that loads after Pi Next Prompt can redact the main request too late to change the captured prefix. If you rely on outbound redaction, leave sharing off and avoid sending sensitive text through Smart or manual recaps.
-- Without an eligible prefix, Smart and manual recaps use visible text from up to four recent exchanges. An explicitly selected prediction model always uses this short request. Automatic recaps skip the turn. A failed request never triggers a second attempt with a shorter transcript.
+- Without an eligible prefix, Smart predictions, instant recaps and manual recaps use visible text from up to four recent exchanges. An explicitly selected prediction model always uses this short request. Away recaps skip the turn. A failed request never triggers a second attempt with a shorter transcript.
 - A hit can refresh the matched prefix's lifetime. The provider determines actual hits and cost. Reading a long cached prefix can cost more than sending a short excerpt, and a miss can incur full input charges. The extension leaves [Pi's cache warming](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/settings.md#model-and-thinking) unchanged and never runs a periodic keep-alive loop.
 
 ## What gets sent
@@ -78,7 +81,7 @@ Run `/predict cache on` to try prefix reuse in Smart mode with `/predict model c
 
 - The default short request contains a prediction instruction and text from up to four completed exchanges on the current branch, capped at 600 characters per user message and 1,200 per answer. Longer messages use the beginning and end. System prompts, hidden reasoning, tool calls, tool results, image blocks and unsent drafts are excluded. Text pasted into a message or quoted in the final reply can still be included.
 - Common secret patterns cause an exchange and older history to be skipped. This check cannot identify every secret. Disable predictions for sensitive conversations.
-- Typing, pasting, changing models or starting another turn cancels pending work. Late results are discarded. A provider may still charge for work already started. The extension asks for up to 192 output tokens and zero retries. Provider support varies.
+- Typing, pasting, changing models or starting another turn cancels pending work. Late results are discarded. A provider may still charge for work already started. Smart requests up to 192 output tokens, or 512 for the combined prediction and instant recap, with zero retries. Provider support varies.
 - Each speaker's text is quoted separately. The model sees examples in Chinese or English and is asked to use your language. If it labels a draft as routine work, the extension also checks for common English and Chinese terms for pushes, releases and deployments. This extra check can miss other wording or suppress an innocent request.
 - Short predictions use a separate cache identifier and a stable prompt prefix to allow reuse between predictions where the provider supports it. Unaccepted suggestions never enter Pi's session history.
 
@@ -115,7 +118,7 @@ npm run check
 npm test
 ```
 
-On Unix with Python 3 and `pexpect`, run `npm run test:terminal`. This drives real Pi terminals in both layouts against a local mock provider and checks cache breakpoints, request counts, cancellation, keyboard controls and saved messages. No live API key is needed. Run `TEST_AUTO_RECAP=1 npm run test:terminal` for the automatic recap check, which waits three minutes in each terminal mode.
+On Unix with Python 3 and `pexpect`, run `npm run test:terminal`. This drives real Pi terminals in both layouts against a local mock provider and checks cache breakpoints, request counts, cancellation, keyboard controls and saved messages. No live API key is needed. Run `TEST_AUTO_RECAP=1 npm run test:terminal` for the away recap check, which waits three minutes in each terminal mode.
 
 [Issues](https://github.com/tzzs/pi-next-prompt/issues) · [Issue labels](https://github.com/tzzs/pi-next-prompt/labels) · [Pi extension API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) · [Changelog](./CHANGELOG.md) · [MIT License](./LICENSE)
 
