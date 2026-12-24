@@ -2,17 +2,17 @@
 
 **English** · [简体中文](./README.zh-CN.md)
 
-A [Pi coding agent](https://pi.dev/) extension that suggests your next message after the assistant finishes. Press **Tab** or **→** to put the gray text in your draft. Edit it, then press **Enter** to send. Typing your own message or pressing **Esc** dismisses the suggestion.
+Pi Next Prompt suggests your next message in the [Pi coding agent](https://pi.dev/) terminal. After Pi finishes a reply, a suggestion can appear in gray in the empty editor. Press **Tab** or **→** to accept it, edit the draft, then press **Enter** to send. Press **Esc** or start typing to dismiss it.
 
 ```sh
 pi install git:github.com/tzzs/pi-next-prompt
 ```
 
-**New in 0.5.0** — `smart` is the default for new installations and upgrades. It can make **one additional, potentially billable model request** per completed turn. Use `/predict inline` for suggestions in the existing request or `/predict off` to disable them.
+**Smart mode is on by default.** It can make **one additional, potentially billable model request** per completed turn. Use `/predict inline` for suggestions in the existing request or `/predict off` to disable them.
 
-![Pi suggests a follow-up about a missing CSV row. The user presses Right Arrow, adds “Use Python.”, sends the draft, then dismisses the next suggestion with Esc.](./assets/demo.gif)
+![Right Arrow accepts the suggestion to ask how to keep the first CSV row. The user adds “Use Python.” and presses Enter to send. Esc dismisses the next suggestion.](./assets/demo.gif)
 
-*Recorded in the Pi terminal with scripted model replies. The highlighted keys show what the user pressed.*
+*Recorded in the Pi terminal with scripted replies. Watch the gray suggestion become an editable draft when the Right Arrow key lights up.*
 
 ## Try it
 
@@ -92,4 +92,6 @@ npm test
 
 On Unix with Python 3 and `pexpect`, run `npm run test:terminal`. This drives real Pi terminals in both layouts against a local mock provider and checks requests, cancellation, keyboard controls and saved messages. No live API key is needed.
 
-[Pi extension API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) · [Changelog](./CHANGELOG.md) · [MIT License](./LICENSE)
+[Issues](https://github.com/tzzs/pi-next-prompt/issues) · [Issue labels](https://github.com/tzzs/pi-next-prompt/labels) · [Pi extension API](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) · [Changelog](./CHANGELOG.md) · [MIT License](./LICENSE)
+
+Related GitHub topics · [pi-coding-agent](https://github.com/topics/pi-coding-agent) · [pi-extension](https://github.com/topics/pi-extension) · [prompt-suggestions](https://github.com/topics/prompt-suggestions) · [ghost-text](https://github.com/topics/ghost-text)

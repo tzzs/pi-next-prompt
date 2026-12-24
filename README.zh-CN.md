@@ -2,17 +2,17 @@
 
 [English](./README.md) · **简体中文**
 
-[Pi](https://pi.dev/) 完成回复后，插件会在空输入框里用灰字预测你接下来可能说的话。按 **Tab** 或 **右方向键 →** 填入整句，修改后按 **Enter** 发送。按 **Esc** 或直接打字即可忽略建议。
+Pi Next Prompt 是 [Pi 编程助手](https://pi.dev/) 的终端扩展。Pi 回复结束后，空输入框里会以灰字显示你接下来可能想发的消息。按 **Tab** 或 **右方向键 →** 填入整句，修改后按 **Enter** 发送。按 **Esc** 或直接打字即可忽略建议。
 
 ```sh
 pi install git:github.com/tzzs/pi-next-prompt
 ```
 
-**0.5.0 版本变更**　新安装和升级后都默认使用 `smart`。每轮完整回复后，插件可能**额外发起一次模型请求并产生费用**。用 `/predict inline` 可以随原回复生成建议，用 `/predict off` 可以关闭预测。
+**默认开启 Smart 模式。** 每轮完整回复后，插件可能**额外发起一次模型请求并产生费用**。用 `/predict inline` 可以随原回复生成建议，用 `/predict off` 可以关闭预测。
 
-![Pi 建议追问如何保留 CSV 首行。用户按右方向键填入，补充使用 Python 的要求后发送，再按 Esc 忽略下一条建议。](./assets/demo.gif)
+![Pi 英文演示。用户按右方向键接受关于保留 CSV 首行的建议，补充使用 Python 的要求后按 Enter 发送，再按 Esc 忽略下一条建议。](./assets/demo.gif)
 
-*Pi 终端实录，回复由本地脚本模拟。底部高亮展示实际按下的键。*
+*Pi 终端实录，回复由本地脚本模拟。右方向键高亮时，灰色建议变成可以编辑的草稿。*
 
 ## 快速验证
 
@@ -94,4 +94,6 @@ npm test
 
 安装 Python 3 和 `pexpect` 的 Unix 系统还可以运行 `npm run test:terminal`。测试使用真实 Pi 普通和全屏终端、临时会话及本地模拟服务，检查请求次数、取消、快捷键和保存的消息，无需真实 API 密钥。
 
-[Pi 扩展文档](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) · [更新记录](./CHANGELOG.md) · [MIT 许可证](./LICENSE)
+[问题反馈](https://github.com/tzzs/pi-next-prompt/issues) · [问题标签](https://github.com/tzzs/pi-next-prompt/labels) · [Pi 扩展文档](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/extensions.md) · [更新记录](./CHANGELOG.md) · [MIT 许可证](./LICENSE)
+
+GitHub 相关话题 · [pi-coding-agent](https://github.com/topics/pi-coding-agent) · [pi-extension](https://github.com/topics/pi-extension) · [prompt-suggestions](https://github.com/topics/prompt-suggestions) · [ghost-text](https://github.com/topics/ghost-text)
