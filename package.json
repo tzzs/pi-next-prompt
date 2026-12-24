@@ -1,6 +1,6 @@
 {
   "name": "pi-next-prompt",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "license": "MIT",
   "description": "Suggest your next message and recap your Pi session. Press Tab or Right Arrow to edit a suggestion, or run /recap to catch up.",

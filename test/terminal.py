@@ -14,6 +14,7 @@ SUGGESTION = '给解析函数补上单元测试，覆盖空字符串。'
 OFFER = '这一版落地，我顺手验一下？'
 REQUEST = '等这版提交后再帮我跑一遍测试。'
 REPLY = '我已添加解析函数，尚未添加单元测试。'
+SUMMARY = '解析已完成，下一步验证空字符串。'
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -278,8 +279,11 @@ class AnthropicMock(BaseHTTPRequestHandler):
         n = len(self.server.requests)
         recap = 'The user is returning.' in str(body['messages'][-1])
         answer = '先补上空值测试。' if recap else REPLY + str(n)
-        predict = 'Predict the human' in str(body['messages'][-1])
-        if predict:
+        instant = '"recap"' in str(body['messages'][-1])
+        predict = 'Predict the human' in str(body['messages'][-1]) or instant
+        if instant:
+            answer = json.dumps({'reply': 'result', 'user': SUGGESTION, 'recap': SUMMARY + str(n)}, ensure_ascii=False)
+        elif predict:
             answer = json.dumps({'reply': 'result', 'user': SUGGESTION}, ensure_ascii=False)
         usage = dict(input_tokens=30, output_tokens=1, cache_read_input_tokens=5000 if recap or predict else 0,
                      cache_creation_input_tokens=0 if recap or predict else 5000)
@@ -370,7 +374,29 @@ def check_recap(mode, automatic=False):
             assert 'cache_control' not in str(smart['messages'][-2:])
             assert 'Predict the human' in smart['messages'][-1]['content']
             assert SUGGESTION not in sessions[0].read_text()
-            print(mode, 'automatic' if automatic else 'manual', 'recap + smart OK: same prefix and tools, clean history', flush=True)
+            submit('/recap instant')
+            proc.expect_exact('即时回顾已开启')
+            submit('接下来要验证什么？')
+            proc.expect_exact('[Tab/→]')
+            assert SUMMARY + '9' in proc.before and SUGGESTION in proc.before, proc.before
+            assert len(server.requests) == 9
+            main, combined = server.requests[-2:]
+            assert main['messages'] == combined['messages'][:-2]
+            assert combined['messages'][-2] == {'role': 'assistant', 'content': REPLY + '8'}
+            assert '"recap"' in combined['messages'][-1]['content']
+            assert 'cache_control' not in str(combined['messages'][-2:])
+            proc.send('\t')
+            proc.expect_exact(SUGGESTION)
+            assert len(server.requests) == 9
+            proc.send('\r')
+            proc.expect_exact(SUMMARY + '11')
+            assert len(server.requests) == 11
+            sent = server.requests[9]['messages'][-1]
+            assert sent['role'] == 'user' and SUGGESTION in str(sent), sent
+            assert SUMMARY not in str(server.requests[9:])
+            history = sessions[0].read_text()
+            assert SUGGESTION in history and SUMMARY not in history
+            print(mode, 'automatic' if automatic else 'manual', 'recap + smart OK: same prefix, instant pair, clean history', flush=True)
         finally:
             proc.close(force=True)
             server.shutdown()

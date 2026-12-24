@@ -49,6 +49,206 @@ function setup(t, config = {}) {
   };
 }
 
+const draft = "给解析函数增加空值测试。";
+const combined = (overrides = {}) => assistant(JSON.stringify({
+  reply: "result", user: draft, recap: summary, ...overrides,
+}));
+
+test("instant mode shows a widget and editable suggestion together on the first turn with one request", async t => {
+  const h = setup(t, { preset: "smart" });
+  await h.recap("instant");
+  assert.match(h.notifications.at(-1), /即时回顾已开启/);
+  h.complete({ count: 1, cached: 0 });
+  const original = structuredClone(h.state.branch);
+  h.tick(200);
+  await flush();
+  assert.equal(h.calls.length, 1);
+  const [call] = h.calls;
+  assert.match(call.context.systemPrompt, /"recap"/);
+  assert.match(call.context.systemPrompt, /"reply":"decision","user":null/);
+  assert.equal(call.options.maxTokens, 512);
+  assert.equal(call.options.onPayload, undefined);
+  assert.equal(call.options.maxRetries, 0);
+  assert.equal(call.context.tools, undefined);
+  assert.equal(h.text(), "");
+  assert.equal(h.visible(), false);
+  const result = combined();
+  result.usage.cacheRead = 12;
+  call.resolve(result);
+  await flush();
+  assert.ok(h.text().includes(summary));
+  assert.ok(h.visible());
+  assert.equal(h.editor.getText(), "");
+  assert.deepEqual(h.state.branch, original);
+  await h.recap("status");
+  assert.match(h.notifications.at(-1), /即时回顾.*缓存读取 12/);
+  await h.command("");
+  assert.match(h.notifications.at(-1), /额外请求 1 次/);
+  h.terminal(blur);
+  h.tick(300_000);
+  assert.equal(h.calls.length, 1);
+  assert.deepEqual(h.writes, []);
+  h.editor.handleInput("\t");
+  assert.equal(h.editor.getText(), draft);
+  assert.equal(h.text(), "");
+  assert.deepEqual(h.submissions, []);
+});
+
+test("instant mode independently validates each field without retries or accidental approvals", async t => {
+  const h = setup(t, { preset: "smart" });
+  await h.recap("instant");
+  for (const [response, showRecap, showDraft] of [
+    [combined({ reply: "decision", user: "确认发布" }), true, false],
+    [combined({ reply: "done", user: null }), true, false],
+    [combined({ reply: "offer", user: "发布正式版" }), true, false],
+    [combined({ user: answer }), true, false],
+    [combined({ user: "/quit" }), true, false],
+    [combined({ recap: "password=sensitive" }), false, true],
+    [combined({ recap: "x\u001b[31m" }), false, true],
+    [combined({ recap: undefined }), false, true],
+    [combined({ recap: { text: "unknown" } }), false, true],
+    [combined({ other: true }), true, false],
+    [assistant("invalid JSON"), false, false],
+    [{ ...combined(), stopReason: "length" }, false, false],
+    [{ ...combined(), content: [...combined().content, { type: "toolCall", name: "read" }] }, false, false],
+  ]) {
+    const n = h.calls.length;
+    h.complete();
+    h.tick(200);
+    await flush();
+    h.calls.at(-1).resolve(response);
+    await flush();
+    assert.equal(!!h.text(), showRecap, JSON.stringify(response));
+    assert.equal(h.visible(), showDraft, JSON.stringify(response));
+    assert.equal(h.editor.getText(), "");
+    assert.equal(h.calls.length, n + 1);
+  }
+});
+
+test("instant follows Smart cache and model choices without also scheduling an away recap", async t => {
+  const h = setup(t, { preset: "smart" });
+  await h.recap("on");
+  await h.command("cache on");
+  h.complete();
+  await h.recap("instant");
+  assert.equal(h.terminal(blur), undefined);
+  h.complete();
+  h.tick(200);
+  await flush();
+  assert.equal(h.calls.length, 1);
+  const call = h.calls[0];
+  const fork = call.options.onPayload({}, model);
+  assert.deepEqual(fork.messages.slice(0, -2), payload.messages);
+  assert.match(fork.messages.at(-1).content, /"recap"/);
+  assert.equal(fork.max_tokens, 512);
+  call.resolve(combined());
+  await flush();
+  h.terminal(blur);
+  h.tick(180_000);
+  assert.equal(h.calls.length, 1);
+  await h.command("model other/small");
+  h.complete();
+  h.tick(200);
+  await flush();
+  const second = h.calls[1];
+  assert.equal(second.model.provider, "other");
+  assert.equal(second.options.onPayload, undefined);
+  assert.match(second.context.systemPrompt, /"recap"/);
+  assert.equal(second.context.tools, undefined);
+  second.resolve(combined());
+  await flush();
+  assert.ok(h.visible() && h.text().includes(summary));
+});
+
+test("instant respects input, model changes and mode switches even when the provider responds late", async t => {
+  const h = setup(t, { preset: "smart" });
+  for (const event of ["typing", "model_select", "off", "on", "session_tree", "agent_start"]) {
+    await h.recap("instant");
+    h.complete();
+    h.tick(200);
+    await flush();
+    const call = h.calls.at(-1);
+    if (event === "typing") h.editor.setText("draft");
+    else if (event === "off" || event === "on") await h.recap(event);
+    else h.emit(event);
+    assert.ok(call.options.signal.aborted, event);
+    call.resolve(combined());
+    await flush();
+    assert.equal(h.text(), "");
+    assert.equal(h.visible(), false);
+    h.editor.setText("");
+  }
+  await h.recap("off");
+  h.complete();
+  h.tick(200);
+  await flush();
+  const plain = h.calls.at(-1);
+  assert.equal(plain.options.maxTokens, 192);
+  assert.doesNotMatch(plain.context.systemPrompt, /"recap"/);
+  plain.resolve(combined());
+  await flush();
+  assert.equal(h.text(), "");
+  assert.equal(h.visible(), false);
+});
+
+test("instant status replaces stale cache reads on failures, cancellation and timeout", async t => {
+  const h = setup(t, { preset: "smart" });
+  await h.recap("instant");
+  const checkStatus = async pattern => {
+    await h.recap("status");
+    assert.match(h.notifications.at(-1), pattern);
+    assert.doesNotMatch(h.notifications.at(-1), /缓存读取|internal error/);
+  };
+  for (const [event, expected] of [["error", /预测失败/], ["typing", /已取消/], ["timeout", /超时/]]) {
+    h.complete();
+    h.tick(200);
+    await flush();
+    h.calls.at(-1).resolve(combined());
+    await flush();
+    await h.recap("status");
+    assert.match(h.notifications.at(-1), /缓存读取/);
+    h.complete();
+    h.tick(200);
+    await flush();
+    await checkStatus(/预测中/);
+    const call = h.calls.at(-1);
+    if (event === "error") call.reject(new Error("internal error"));
+    else if (event === "typing") h.editor.setText("draft");
+    else h.tick(15_000);
+    await flush();
+    await checkStatus(expected);
+    call.resolve(combined());
+    await flush();
+    await checkStatus(expected);
+    assert.equal(h.text(), "");
+    h.editor.setText("");
+  }
+});
+
+test("startup instant mode pauses outside Smart and never changes the prediction mode", async t => {
+  process.env.PI_NEXT_PROMPT_RECAP = "instant";
+  const h = setup(t);
+  delete process.env.PI_NEXT_PROMPT_RECAP;
+  for (const mode of ["off", "inline", "strong"]) {
+    await h.command(mode);
+    await h.recap("status");
+    assert.match(h.notifications.at(-1), /已暂停/);
+    h.complete();
+    h.tick(300_000);
+    await flush();
+    assert.equal(h.calls.length, 0);
+  }
+  await h.command("smart");
+  h.complete();
+  h.tick(200);
+  await flush();
+  assert.equal(h.calls.length, 1);
+  h.calls[0].resolve(combined());
+  await flush();
+  assert.ok(h.text().includes(summary));
+  assert.ok(h.visible());
+});
+
 test("smart cache opt-in shares the main input without enabling recap or writing the prediction prompt", async t => {
   const h = setup(t, { preset: "smart" });
   await h.recap("status");
