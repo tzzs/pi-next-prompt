@@ -17,6 +17,13 @@ REPLY = '我已添加解析函数，尚未添加单元测试。'
 SUMMARY = '解析已完成，下一步验证空字符串。'
 
 
+def pi_env(agent):
+    env = {key: value for key, value in os.environ.items() if not key.startswith('PI_NEXT_PROMPT_')}
+    env.update(PI_CODING_AGENT_DIR=str(agent), PI_OFFLINE='1', TERM='xterm-256color',
+               HOME=str(agent), PI_CODING_AGENT_SESSION_DIR=str(agent / 'sessions'))
+    return env
+
+
 class Mock(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -155,11 +162,8 @@ def check(mode, smart=False):
         config = {'providers': {'mock': {'baseUrl': f'http://127.0.0.1:{server.server_port}/v1',
                   'api': 'openai-completions', 'apiKey': 'demo', 'models': [{'id': 'local-test'}, {'id': 'small'}]}}}
         (agent / 'models.json').write_text(json.dumps(config))
-        env = dict(os.environ, PI_CODING_AGENT_DIR=directory, PI_OFFLINE='1',
-                   TERM='xterm-256color', HOME=directory, PI_CODING_AGENT_SESSION_DIR=str(agent / 'sessions'))
-        for key in list(env):
-            if key.startswith('PI_NEXT_PROMPT_'):
-                del env[key]
+        env = pi_env(agent)
+        env.update(PI_NEXT_PROMPT_RECAP='0', PI_NEXT_PROMPT_CACHE='0')
         args = ['--no-approve', '--no-extensions', '--no-tools', '--no-skills', '--no-mcp',
                 '--tui-mode', mode, '--model', 'mock/local-test', '-e', './pi-next-prompt.ts']
         proc = pexpect.spawn(str(ROOT / 'node_modules/.bin/pi'), args, encoding='utf-8', timeout=8,
@@ -307,7 +311,30 @@ class AnthropicMock(BaseHTTPRequestHandler):
             self.wfile.write((f"event: {event['type']}\ndata: {json.dumps(event)}\n\n").encode())
 
 
-def check_recap(mode, automatic=False):
+def check_defaults(proc, server, agent, submit, mode):
+    settings = agent / 'pi-next-prompt.json'
+    assert not settings.exists()
+    submit('请检查解析函数')
+    proc.expect_exact('[Tab/→]')
+    assert REPLY + '1' in proc.before and SUMMARY + '2' in proc.before and SUGGESTION in proc.before, proc.before
+    submit('/predict')
+    proc.expect_exact('额外请求 1 次')
+    assert 'smart' in proc.before and '跟随当前' in proc.before, proc.before
+    assert len(server.requests) == 2
+    main, combined = server.requests
+    assert main['model'] == combined['model'] == 'local-test'
+    assert main['tools'] and main['tools'] == combined['tools']
+    assert main['system'] == combined['system']
+    assert 'cache_control' in str(main['messages'][-1])
+    assert main['messages'] == combined['messages'][:-2]
+    assert combined['messages'][-2] == {'role': 'assistant', 'content': REPLY + '1'}
+    assert '"recap"' in combined['messages'][-1]['content']
+    assert 'cache_control' not in str(combined['messages'][-2:])
+    assert not settings.exists()
+    print(mode, 'defaults OK: smart, current model, shared prefix, instant pair, no settings written', flush=True)
+
+
+def check_recap(mode, automatic=False, *, defaults=False):
     with TemporaryDirectory() as directory, ThreadingHTTPServer(('127.0.0.1', 0), AnthropicMock) as server:
         server.requests = []
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -316,10 +343,10 @@ def check_recap(mode, automatic=False):
         config = {'providers': {'mock': {'baseUrl': f'http://127.0.0.1:{server.server_port}',
                   'api': 'anthropic-messages', 'apiKey': 'demo', 'models': [{'id': 'local-test'}]}}}
         (agent / 'models.json').write_text(json.dumps(config))
-        env = dict(os.environ, PI_CODING_AGENT_DIR=directory, PI_OFFLINE='1', TERM='xterm-256color',
-                   HOME=directory, PI_CODING_AGENT_SESSION_DIR=str(agent / 'sessions'),
-                   PI_NEXT_PROMPT_MODE='off', PI_NEXT_PROMPT_RECAP='1',
-                   PI_NEXT_PROMPT_MODEL='current', PI_NEXT_PROMPT_CACHE='0')
+        env = pi_env(agent)
+        if not defaults:
+            env.update(PI_NEXT_PROMPT_MODE='off', PI_NEXT_PROMPT_RECAP='1',
+                       PI_NEXT_PROMPT_MODEL='current', PI_NEXT_PROMPT_CACHE='0')
         args = ['--no-approve', '--no-extensions', '--tools', 'read', '--no-skills', '--no-mcp',
                 '--tui-mode', mode, '--model', 'mock/local-test', '-e', './pi-next-prompt.ts']
         proc = pexpect.spawn(str(ROOT / 'node_modules/.bin/pi'), args, encoding='utf-8', timeout=12,
@@ -333,6 +360,8 @@ def check_recap(mode, automatic=False):
         try:
             proc.expect_exact('pi-next-prompt.ts')
             time.sleep(0.4)
+            if defaults:
+                return check_defaults(proc, server, agent, submit, mode)
             for i in range(1, 4):
                 submit('请检查解析函数 ' + str(i))
                 proc.expect_exact(REPLY + str(i))
@@ -466,6 +495,8 @@ def check_recap(mode, automatic=False):
 
 if __name__ == '__main__':
     wait_for_blur = os.environ.get('TEST_AUTO_RECAP') == '1'
+    check_recap('regular', defaults=True)
+    check_recap('fullscreen', defaults=True)
     check_recap('regular', wait_for_blur)
     check_recap('fullscreen', wait_for_blur)
     check('regular', smart=True)

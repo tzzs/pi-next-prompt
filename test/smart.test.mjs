@@ -69,7 +69,8 @@ test("default smart leaves the main request, streamed answer and saved reply unt
   assert.ok(context.messages[0].content.includes(answer));
   assert.equal(context.tools, undefined);
   assert.equal(opts.maxRetries, 0);
-  assert.equal(opts.maxTokens, 192);
+  assert.match(context.systemPrompt, /"recap"/);
+  assert.equal(opts.maxTokens, 512);
   assert.equal(opts.timeoutMs, 15000);
   assert.equal(opts.disableContinuation, true);
   assert.equal(opts.cacheRetention, "short");
