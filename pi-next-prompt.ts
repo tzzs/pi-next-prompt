@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import timers from "node:timers/promises";
-import { CustomEditor, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CustomEditor, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, matchesKey, renderFakeCursor, type TUI, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
 const MARKER = "<!--pi-next:";
@@ -303,12 +305,12 @@ function mainPrefix(payload: unknown, ctx: ExtensionContext) {
   if (sensitive || SENSITIVE.test(json)) return;
   return {
     body: JSON.parse(json) as typeof body, model: { ...model }, session: ctx.sessionManager.getSessionId(),
-    expires: Date.now() + ttl * 0.9,
+    windowMs: ttl * 0.9, expires: Date.now() + ttl * 0.9,
   };
 }
 
 type Prefix = NonNullable<ReturnType<typeof mainPrefix>>;
-type CompletedPrefix = Prefix & { reply: string; leaf: string | null };
+type CompletedPrefix = Prefix & { reply: string; leaf: string | null; tokens: number };
 
 function sameModel(a: ExtensionContext["model"], b: ExtensionContext["model"]) {
   return !!a && !!b && a.api === b.api && a.id === b.id && a.provider === b.provider && a.baseUrl === b.baseUrl;
@@ -323,7 +325,10 @@ function completePrefix(prefix: Prefix | undefined, ctx: ExtensionContext): Comp
       (last.responseModel && last.responseModel !== last.model) ||
       last.content.some(b => b.type === "toolCall") || !(last.usage.cacheRead || last.usage.cacheWrite)) return;
   const reply = last.content.map(b => b.type === "text" ? b.text : "").join("").trim();
-  if (reply && !SENSITIVE.test(reply)) return { ...prefix, reply, leaf: ctx.sessionManager.getLeafId() };
+  const tokens = (last.usage.cacheRead ?? 0) + (last.usage.cacheWrite ?? 0);
+  if (reply && !SENSITIVE.test(reply) && Number.isSafeInteger(tokens) && tokens > 0) {
+    return { ...prefix, reply, tokens, leaf: ctx.sessionManager.getLeafId() };
+  }
 }
 
 function usable(prefix: CompletedPrefix | undefined, ctx: ExtensionContext) {
@@ -334,11 +339,13 @@ function usable(prefix: CompletedPrefix | undefined, ctx: ExtensionContext) {
 
 // Reuse the raw provider prefix only for the original destination. A standalone
 // stream has no tool executor, and disableContinuation protects Pi's live thread.
-function forkOptions(prefix: CompletedPrefix, instruction: string, maxTokens: number) {
+function forkOptions(prefix: CompletedPrefix, instruction: string, maxTokens: number, authorized: () => boolean) {
   return {
     sessionId: prefix.session,
     onPayload: (_body: unknown, target: ExtensionContext["model"]) => {
-      if (!sameModel(prefix.model, target) || Date.now() >= prefix.expires) throw new Error("Stale session prefix");
+      if (!sameModel(prefix.model, target) || Date.now() >= prefix.expires || !authorized()) {
+        throw new Error("Stale session prefix");
+      }
       return {
         ...prefix.body, max_tokens: maxTokens,
         messages: [...prefix.body.messages, { role: "assistant", content: prefix.reply },
@@ -356,57 +363,249 @@ function recapText(raw: string) {
   return chars.length > 400 ? chars.slice(0, 399).join("") + "…" : text;
 }
 
-type RecapMode = "off" | "on" | "instant";
+type RecapMode = "off" | "away" | "instant";
+type Preferences = { mode: Mode; model: string; cache: boolean; recap: RecapMode };
 
-function initialRecapMode(): RecapMode {
-  const value = process.env.PI_NEXT_PROMPT_RECAP;
-  return value === "instant" ? "instant" : value === "1" ? "on" : "off";
+function validModelSpec(value: unknown): value is string {
+  return typeof value === "string" && (value === "current" ||
+    (/^[^/\s]+\/\S+$/u.test(value) && !/[\p{Cc}\p{Cf}]/u.test(value) && !SENSITIVE.test(value)));
+}
+
+function readPreferences(path: string): Preferences | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (record(value)) {
+    const { mode, model, cache, recap } = value;
+    if (typeof mode === "string" && isMode(mode) && validModelSpec(model) && typeof cache === "boolean" &&
+        (recap === "off" || recap === "instant" || recap === "away")) return { mode, model, cache, recap };
+  }
+  throw new Error("Invalid preferences");
+}
+
+function writePreferences(path: string, prefs: Preferences) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temp = path + "." + randomUUID();
+  try {
+    writeFileSync(temp, JSON.stringify(prefs, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    renameSync(temp, path);
+  } catch (error) {
+    rmSync(temp, { force: true });
+    throw error;
+  }
+}
+
+function startup(ctx: ExtensionContext, prefs?: Preferences): Preferences {
+  const mode = process.env.PI_NEXT_PROMPT_MODE?.trim() || prefs?.mode || "smart";
+  const model = process.env.PI_NEXT_PROMPT_MODEL?.trim() || prefs?.model || "current";
+  const cache = process.env.PI_NEXT_PROMPT_CACHE;
+  const recap = process.env.PI_NEXT_PROMPT_RECAP ?? prefs?.recap;
+  if (!isMode(mode)) ctx.ui.notify("PI_NEXT_PROMPT_MODE 无效，预测已关闭。", "warning");
+  return {
+    mode: isMode(mode) ? mode : "off", model,
+    cache: cache === undefined ? prefs?.cache ?? false : cache === "1",
+    recap: recap === "instant" ? "instant" : recap === "away" || recap === "1" ? "away" : "off",
+  };
+}
+
+type Model = NonNullable<ExtensionContext["model"]>;
+type RequestKind = "smart" | "instant" | "manual" | "away";
+type Plan = {
+  model: Model;
+  context: Parameters<ExtensionContext["modelRegistry"]["streamSimple"]>[1];
+  instruction: string;
+  prefix?: CompletedPrefix;
+  cacheId?: string;
+  accept: (raw: string, read: number) => void;
+};
+
+function modelKey(model: ExtensionContext["model"]) {
+  return model && JSON.stringify([model.provider, model.id, model.api, model.baseUrl]);
+}
+
+function locationKey(ctx: ExtensionContext) {
+  return JSON.stringify([ctx.sessionManager.getSessionId(), ctx.sessionManager.getLeafId(), modelKey(ctx.model)]);
+}
+
+// One editor, one active job. The owner completes immediately on cancellation even if
+// the provider ignores AbortSignal. A late provider result never owns the next job.
+function backgroundRequests(
+  timeoutMs: number, blocked: (ctx: ExtensionContext, readingRecap?: boolean) => string | undefined,
+  renewed: (prefix: CompletedPrefix) => void,
+) {
+  let active: {
+    kind: RequestKind; key: string; done: Promise<void>; abort: (reason?: string) => void;
+    started: boolean; sentPrefix?: CompletedPrefix;
+  } | undefined;
+  const counts = { smart: 0, instant: 0, manual: 0, away: 0 };
+  let last = "";
+
+  function cancel(reason?: string) {
+    active?.abort(reason);
+  }
+
+  function joinRecap(ctx: ExtensionContext, refresh: boolean) {
+    if (active && active.key === locationKey(ctx) && active.kind !== "smart" &&
+        !(refresh && active.kind === "instant")) return active.done;
+  }
+
+  function run(ctx: ExtensionContext, kind: RequestKind, prepare: () => Plan | string,
+    report: (reason: string, warn: boolean) => void) {
+    cancel();
+    const smart = kind === "smart" || kind === "instant";
+    const failure = smart ? "上轮后台预测失败，请检查模型或凭据" : "生成回顾失败，请检查模型或凭据";
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const controller = new AbortController();
+    const { signal } = controller;
+    const key = locationKey(ctx);
+    const timeout = setTimeout(() => abort(smart ? "上轮后台预测超时" : "生成回顾超时", true), timeoutMs);
+    function finish() {
+      clearTimeout(timeout);
+      if (active?.done === promise) active = undefined;
+      resolve();
+    }
+    function abort(reason = smart ? "后台预测已取消" : "回顾已取消", warn = false) {
+      if (active?.done !== promise) return;
+      if (active.started) last += " · " + reason;
+      finish();
+      controller.abort();
+      report(reason, warn);
+    }
+    function current() {
+      if (signal.aborted || active?.done !== promise) return false;
+      const reason = blocked(ctx, active.started && kind !== "smart");
+      if (reason || locationKey(ctx) !== key) {
+        abort(reason ?? "对话已变化，已丢弃结果");
+        return false;
+      }
+      return true;
+    }
+    async function execute() {
+      try {
+        if (smart) await timers.setTimeout(180, undefined, { signal });
+        if (!current()) return;
+        const plan = prepare();
+        if (typeof plan === "string") return report(plan, true);
+        const { prefix, model, context, instruction, cacheId } = plan;
+        const maxTokens = kind === "instant" ? 512 : smart ? 192 : 384;
+        let sent: number | undefined;
+        const authorize = () => {
+          if (!current()) return false;
+          sent ??= Date.now();
+          job.sentPrefix = prefix;
+          return true;
+        };
+        const path = prefix ? "主会话前缀" : "最近问答";
+        last = "最近 " + kind + " · " + model.provider + "/" + model.id + " · " + path;
+        counts[kind]++;
+        job.started = true;
+        const result = await ctx.modelRegistry.streamSimple(model, context, {
+          signal, timeoutMs, maxRetries: 0, maxTokens, disableContinuation: true,
+          ...(prefix ? forkOptions(prefix, instruction, maxTokens, authorize)
+            : cacheId ? { sessionId: cacheId, cacheRetention: "short" as const } : { sessionId: randomUUID() }),
+        }).result();
+        if (!current()) return;
+        const { cacheRead: read = 0, cacheWrite: written = 0, totalTokens } = result.usage ?? {};
+        if (totalTokens) last += " · " + totalTokens + " tokens";
+        last += " · 缓存读取 " + read + "，写入 " + written;
+        if (result.stopReason !== "stop" || result.content.some(b => b.type === "toolCall")) {
+          const reason = result.stopReason === "length" ? (smart ? "上轮后台预测被截断" : "回顾被截断") : failure;
+          last += " · " + reason;
+          return report(reason, true);
+        }
+        // A partial read could be just a system prompt. Only extend the original
+        // breakpoint on full coverage, conservatively timed from request dispatch.
+        if (prefix && sent !== undefined && Number.isSafeInteger(read) && read >= prefix.tokens &&
+            result.provider === model.provider && result.model === model.id &&
+            (!result.responseModel || result.responseModel === model.id)) {
+          prefix.expires = sent + prefix.windowMs;
+          renewed(prefix);
+        }
+        plan.accept(result.content.map(b => b.type === "text" ? b.text : "").join(""), read);
+      } catch {
+        if (!signal.aborted && active?.done === promise) {
+          if (job.started) last += " · 请求失败";
+          report(failure, true);
+        }
+      } finally {
+        finish();
+      }
+    }
+    const job: NonNullable<typeof active> = { kind, key, done: promise, abort, started: false };
+    active = job;
+    void execute();
+    return promise;
+  }
+
+  function stats() {
+    const { smart, instant, manual, away } = counts;
+    const total = smart + instant + manual + away;
+    return `额外请求 ${total} 次（预测 ${smart}，合并 ${instant}，手动 ${manual}，离开 ${away}）` +
+      (last ? " · " + last : "");
+  }
+
+  function reset() {
+    cancel();
+    counts.smart = counts.instant = counts.manual = counts.away = 0;
+    last = "";
+  }
+  return {
+    run, joinRecap, cancel, stats, reset, get kind() { return active?.kind; },
+    using: (prefix: CompletedPrefix) => active?.sentPrefix === prefix ? active.done : undefined,
+    get fetchingRecap() { return active?.started && active.kind !== "smart"; },
+  };
 }
 
 function sessionRecap(
-  pi: ExtensionAPI, timeoutMs: number, blocked: (ctx: ExtensionContext) => string | undefined,
-  smart: { active: () => boolean; cancel: () => void; status: () => string },
+  pi: ExtensionAPI, jobs: ReturnType<typeof backgroundRequests>, blocked: (ctx: ExtensionContext) => string | undefined,
+  smart: { active: () => boolean; target: (ctx: ExtensionContext) => Model | undefined; status: () => string;
+    revokeAway: () => void },
 ) {
-  let mode = initialRecapMode();
+  let mode: RecapMode = "off";
   let status: string | undefined = "等待下一轮回复";
   let ready: CompletedPrefix | undefined;
-  let request: AbortController | undefined;
+  let saved: { text: string; location: string; target: string | undefined; instant: boolean } | undefined;
   let dismiss: (() => void) | undefined;
   let away = false;
-  let due: (() => void) | undefined;
+  let pendingAway: { ctx: ExtensionContext; deadline: number } | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   let stopFocus: (() => void) | undefined;
   let startFocus: (() => void) | undefined;
 
-  function show(ctx: ExtensionContext, text: string, source: string, cacheRead: number) {
-    status = source + " · 缓存读取 " + cacheRead + " tokens";
+  function display(ctx: ExtensionContext, text: string) {
     ctx.ui.setWidget(RECAP_WIDGET, [ctx.ui.theme.fg("accent", "回顾 · ") + text]);
     dismiss = () => ctx.ui.setWidget(RECAP_WIDGET, undefined);
   }
 
+  function remember(ctx: ExtensionContext, text: string, source: string, read: number, instantModel?: Model) {
+    // Retain only filtered text and identity, never the prompt, tools or raw output.
+    saved = { text, location: locationKey(ctx), target: modelKey(instantModel ?? ctx.model), instant: !!instantModel };
+    status = source + " · 缓存读取 " + read + " tokens";
+    if (!blocked(ctx)) display(ctx, text);
+  }
+
   function beginPrediction() {
     if (mode !== "instant") return false;
-    // Until we receive a recap, share Smart's progress, cancellation and failure status.
     status = undefined;
     return true;
   }
 
-  function showInstant(ctx: ExtensionContext, text: string, cacheRead: number) {
+  function showInstant(ctx: ExtensionContext, text: string, read: number, model: Model) {
     if (mode !== "instant") return;
-    if (text) show(ctx, text, "与 Smart 同次生成", cacheRead);
+    if (text) remember(ctx, text, "与 Smart 同次生成", read, model);
     else status = "上轮未返回可用的回顾";
   }
 
-  function activity() {
+  function activity(keepRequest = false) {
     clearTimeout(timer);
-    due = undefined;
-    if (status === RECAP_WAITING) status = "自动回顾已取消";
-    if (request) {
-      request.abort();
-      request = undefined;
-      status = "回顾已取消";
-    }
+    if (pendingAway && status === RECAP_WAITING) status = "自动回顾已取消";
+    pendingAway = undefined;
+    if (!keepRequest && (jobs.kind === "manual" || jobs.kind === "away")) jobs.cancel();
     dismiss?.();
     dismiss = undefined;
   }
@@ -415,24 +614,34 @@ function sessionRecap(
     activity();
     clearTimeout(expiry);
     ready = undefined;
+    saved = undefined;
+    status = "等待下一轮回复";
   }
 
   function focus(data: string) {
     if (data === "\x1b[O") {
       away = true;
-      due?.();
+      maybeGenerate();
     } else if (data === "\x1b[I") {
       away = false;
-      if (request) activity();
+      if (jobs.kind === "away") activity();
     } else return;
     return { consume: true };
+  }
+
+  function setMode(next: RecapMode) {
+    if (jobs.kind === "instant" || next === "instant") jobs.cancel();
+    smart.revokeAway();
+    reset();
+    mode = next;
+    configureFocus();
   }
 
   function configureFocus() {
     stopFocus?.();
     stopFocus = undefined;
     away = false;
-    if (mode === "on") startFocus?.();
+    if (mode === "away") startFocus?.();
   }
 
   function connect(ctx: ExtensionContext, tui: TUI) {
@@ -458,128 +667,139 @@ function sessionRecap(
     reset();
     stopFocus?.();
     startFocus = stopFocus = undefined;
-    mode = initialRecapMode();
-    status = "等待下一轮回复";
+    away = false;
+  }
+
+  function maybeGenerate() {
+    if (!away || !pendingAway || Date.now() < pendingAway.deadline) return;
+    const { ctx } = pendingAway;
+    pendingAway = undefined;
+    void generate(ctx, true);
+  }
+
+  function schedule(prefix: CompletedPrefix) {
+    if (ready !== prefix) return;
+    clearTimeout(expiry);
+    expiry = setTimeout(async () => {
+      // A request sent before expiry may confirm a hit just after it. While it
+      // finishes, usable() and onPayload still reject the expired snapshot.
+      const inFlight = jobs.using(prefix);
+      if (inFlight) await inFlight;
+      if (ready !== prefix || Date.now() < prefix.expires) return;
+      ready = undefined;
+      pendingAway = undefined;
+      clearTimeout(timer);
+      if (status === RECAP_WAITING) status = "已错过缓存复用时间";
+    }, prefix.expires - Date.now());
+    expiry.unref?.();
+    if (!pendingAway) return;
+    const dueAt = pendingAway.deadline;
+    // Keep the original deadline. A confirmed Smart hit may restore the window.
+    if (dueAt >= prefix.expires) {
+      status = "缓存剩余时间不足，暂不安排离开后回顾";
+      return;
+    }
+    clearTimeout(timer);
+    status = RECAP_WAITING;
+    timer = setTimeout(maybeGenerate, Math.max(0, dueAt - Date.now()));
+    timer.unref?.();
   }
 
   function settled(ctx: ExtensionContext, prefix: CompletedPrefix | undefined) {
-    if (mode !== "on") return;
+    if (mode !== "away") return;
     if (!prefix) {
       status = "没有可复用的主会话缓存";
       return;
     }
     ready = prefix;
-    expiry = setTimeout(() => {
-      ready = undefined;
-      due = undefined;
-      clearTimeout(timer);
-      if (status === RECAP_WAITING) status = "已错过缓存复用时间";
-    }, prefix.expires - Date.now());
-    expiry.unref?.();
     if (recentExchanges(ctx.sessionManager).length < 3) {
       status = "自动回顾需要三轮完整问答";
+    } else {
+      pendingAway = { ctx, deadline: Date.now() + RECAP_DELAY };
+    }
+    schedule(prefix);
+  }
+
+  function generate(ctx: ExtensionContext, automatic: boolean, refresh = false) {
+    const report = (reason: string, warn: boolean) => {
+      status = reason;
+      if (warn && !automatic) ctx.ui.notify(reason, "warning");
+    };
+    const model = ctx.model;
+    if (!model || blocked(ctx)) return report("请等会话空闲、清空输入框后再回顾。", true);
+    const pending = jobs.joinRecap(ctx, refresh);
+    if (pending) return pending;
+    const prefix = usable(ready, ctx);
+    if (automatic && (mode !== "away" || !away || !prefix)) return;
+
+    if (saved && (saved.location !== locationKey(ctx) ||
+        saved.target !== modelKey(saved.instant ? smart.target(ctx) : model))) saved = undefined;
+    activity();
+    if (saved && !refresh) {
+      status = "已重显本轮回顾 · 未请求模型";
+      display(ctx, saved.text);
       return;
     }
-    status = RECAP_WAITING;
-    timer = setTimeout(() => {
-      due = () => {
-        due = undefined;
-        void generate(ctx, true);
-      };
-      if (away) due();
-    }, RECAP_DELAY);
-    timer.unref?.();
-  }
 
-  async function generate(ctx: ExtensionContext, automatic: boolean) {
-    const model = ctx.model;
-    const fail = (reason: string) => {
-      status = reason;
-      if (!automatic) ctx.ui.notify(reason, "warning");
-    };
-    if (!model || request || blocked(ctx)) return fail("请等会话空闲、清空输入框后再回顾。");
-    const session = ctx.sessionManager.getSessionId();
-    const leaf = ctx.sessionManager.getLeafId();
-    const prefix = usable(ready, ctx);
-    if (automatic && (mode !== "on" || !away || !prefix)) return;
-    const pairs = prefix ? [] : recentExchanges(ctx.sessionManager);
-    if (!prefix && !pairs.length) return fail("没有可回顾的完整问答，或最近内容可能含敏感信息。");
-
-    activity();
-    const controller = new AbortController();
-    request = controller;
     status = "正在生成回顾";
-    const timeout = setTimeout(() => {
-      if (request !== controller) return;
-      activity();
-      fail("生成回顾超时");
-    }, timeoutMs);
-    controller.signal.addEventListener("abort", () => clearTimeout(timeout), { once: true });
-    try {
+    return jobs.run(ctx, automatic ? "away" : "manual", () => {
+      const pairs = prefix ? [] : recentExchanges(ctx.sessionManager);
+      if (!prefix && !pairs.length) return "没有可回顾的完整问答，或最近内容可能含敏感信息。";
       const content = prefix ? RECAP_PROMPT : RECAP_PROMPT + "\n" + JSON.stringify(pairs);
-      const result = await ctx.modelRegistry.streamSimple(model, {
-        messages: [{ role: "user", content, timestamp: Date.now() }],
-      }, {
-        signal: controller.signal, timeoutMs, maxRetries: 0, maxTokens: 384, disableContinuation: true,
-        ...(prefix ? forkOptions(prefix, RECAP_PROMPT, 384) : { sessionId: randomUUID() }),
-      }).result();
-      if (controller.signal.aborted || request !== controller || blocked(ctx) || !sameModel(ctx.model, model) ||
-          session !== ctx.sessionManager.getSessionId() || leaf !== ctx.sessionManager.getLeafId()) return;
-      if (result.stopReason !== "stop" || result.content.some(b => b.type === "toolCall")) {
-        return fail("生成回顾失败，或回复被截断");
-      }
-      const text = recapText(result.content.map(b => b.type === "text" ? b.text : "").join(""));
-      if (!text) return fail("回顾内容为空或已被过滤");
-      show(ctx, text, prefix ? "主会话前缀" : "最近问答", result.usage?.cacheRead ?? 0);
-    } catch {
-      if (!controller.signal.aborted) fail("生成回顾失败，请检查模型或凭据");
-    } finally {
-      clearTimeout(timeout);
-      if (request === controller) request = undefined;
-    }
+      return {
+        model, prefix, instruction: RECAP_PROMPT,
+        context: { messages: [{ role: "user", content, timestamp: Date.now() }] },
+        accept(raw, read) {
+          const text = recapText(raw);
+          if (!text) return report("回顾内容为空或已被过滤", true);
+          remember(ctx, text, prefix ? "主会话前缀" : "最近问答", read);
+        },
+      };
+    }, report);
   }
 
+  function description() {
+    if (mode === "instant") return "即时回顾已开启 · instant · " +
+      (smart.active() ? "与下一句建议共用预测模型和一次请求" : "已暂停，用 /predict smart 启用");
+    return mode === "away" ? "离开后回顾已开启 · away（可能重发主会话并产生费用）" : "自动回顾已关闭 · off";
+  }
+
+  const options = ["instant", "away", "off", "refresh", "status", "on"];
   pi.registerCommand("recap", {
-    description: "回顾当前任务、进度和下一步  /recap [instant|on|off|status]",
-    getArgumentCompletions: prefix => ["instant", "on", "off", "status"]
-      .filter(value => value.startsWith(prefix) && value !== prefix).map(value => ({ value, label: value })),
+    description: "重显或生成当前回顾  /recap [instant|away|off|refresh|status|on]",
+    getArgumentCompletions: prefix => options.filter(value => value.startsWith(prefix) && value !== prefix)
+      .map(value => ({ value, label: value })),
     handler: async (args, ctx) => {
       if (ctx.mode !== "tui" || !startFocus) return ctx.ui.notify("回顾需要 Pi 终端的默认编辑器。", "warning");
       const arg = args.trim();
-      if (!arg) {
-        if (mode === "instant") smart.cancel();
-        return generate(ctx, false);
-      }
-      if (arg === "on" || arg === "off" || arg === "instant") {
-        if (mode === "instant" || arg === "instant") smart.cancel();
-        reset();
-        mode = arg;
-        configureFocus();
-        status = "等待下一轮回复";
-      } else if (arg !== "status") return ctx.ui.notify("用法  /recap [instant|on|off|status]", "warning");
-      if (mode === "instant") {
-        const detail = smart.active() ? "与下一句建议共用预测模型和一次请求" : "已暂停，用 /predict smart 启用";
-        return ctx.ui.notify("即时回顾已开启 · " + detail + " · " + (status ?? smart.status()), "info");
-      }
-      ctx.ui.notify("自动回顾" + (mode === "on" ? "已开启（可能重发主会话并产生费用）" : "已关闭") + " · " + status, "info");
+      if (!arg || arg === "refresh") return generate(ctx, false, arg === "refresh");
+      if (arg === "on" || arg === "away" || arg === "off" || arg === "instant") {
+        setMode(arg === "on" ? "away" : arg);
+      } else if (arg !== "status") return ctx.ui.notify("用法  /recap [instant|away|off|refresh|status|on]", "warning");
+      ctx.ui.notify(description() + " · " + (status ?? smart.status()), "info");
     },
   });
 
-  return { activity, reset, connect, shutdown, settled, beginPrediction, showInstant, get mode() { return mode; } };
+  return { activity, reset, connect, shutdown, settled, beginPrediction, showInstant, setMode, description,
+    renewed: schedule, get mode() { return mode; } };
+}
+
+function typingRecap(text: string) {
+  return text.startsWith("/") && "/recap ".startsWith(text);
 }
 
 class NextPromptEditor extends CustomEditor {
   private ghost = "";
   private displayed = false;
   dim = (s: string) => s;
-  onActivity?: () => void;
+  onActivity?: (readingRecap: boolean) => void;
 
   available() {
     return this.focused && !this.getText() && !this.isShowingAutocomplete();
   }
 
-  cancel() {
-    this.onActivity?.();
+  cancel(readingRecap = false) {
+    this.onActivity?.(readingRecap);
     this.displayed = false;
     if (this.ghost) {
       this.ghost = "";
@@ -594,7 +814,7 @@ class NextPromptEditor extends CustomEditor {
   }
 
   override setText(text: string) {
-    this.cancel();
+    this.cancel(typingRecap(text));
     super.setText(text);
   }
 
@@ -605,7 +825,10 @@ class NextPromptEditor extends CustomEditor {
 
   override handleInput(data: string) {
     const shown = this.displayed && this.available() ? this.ghost : "";
-    this.cancel();
+    // Preserve an already dispatched recap while the user types /recap. Never
+    // start a request with a draft, or keep it when the input diverges.
+    const text = this.getText();
+    this.cancel(text.length <= 7 && (matchesKey(data, "enter") ? text.trimEnd() === "/recap" : typingRecap(text + data)));
     if (shown && (matchesKey(data, "tab") || matchesKey(data, "right"))) {
       super.insertTextAtCursor(shown);
       return;
@@ -638,12 +861,12 @@ class NextPromptEditor extends CustomEditor {
 }
 
 export default function nextPrompt(pi: ExtensionAPI) {
-  const initial = process.env.PI_NEXT_PROMPT_MODE?.trim() || "smart";
-  let mode: Mode = isMode(initial) ? initial : "off";
-  let modelSpec = process.env.PI_NEXT_PROMPT_MODEL?.trim() || "current";
-  let shareCache = process.env.PI_NEXT_PROMPT_CACHE === "1";
-  let capture = false;
-  let pending: Prefix | undefined;
+  let mode: Mode = "smart";
+  let modelSpec = "current";
+  let shareCache = false;
+  let capture: { smart: boolean; away: boolean; pending?: Prefix } | undefined;
+  const prefsPath = join(getAgentDir(), "pi-next-prompt.json");
+  let persisted: Preferences | undefined;
   const configuredTimeout = Number(process.env.PI_NEXT_PROMPT_TIMEOUT_MS);
   const timeoutMs = Number.isSafeInteger(configuredTimeout) && configuredTimeout >= 1000 && configuredTimeout <= 120000
     ? configuredTimeout : 15000;
@@ -653,34 +876,44 @@ export default function nextPrompt(pi: ExtensionAPI) {
   let availableModels: (() => string[]) | undefined;
   let status = "等待下一轮回复";
   let turn: { mode: Mode; cancelled?: boolean; complete?: boolean; text?: string } | undefined;
-  let prediction: AbortController | undefined;
   let cacheId = randomUUID();
-  let requests = 0;
-  let usage = "";
-  const recap = sessionRecap(pi, timeoutMs, blocked, {
-    active: () => mode === "smart", cancel: cancelPrediction, status: () => status,
+  const jobs = backgroundRequests(timeoutMs, blocked, prefix => recap.renewed(prefix));
+  const recap = sessionRecap(pi, jobs, blocked, {
+    active: () => mode === "smart", target: ctx => predictionModel(ctx, modelSpec), status: () => status,
+    revokeAway: () => revoke("away"),
   });
 
   function canShare() {
     return shareCache && mode === "smart" && modelSpec === "current";
   }
 
+  // Enabling a feature cannot repurpose an earlier snapshot. Revocation is immediate.
+  function revoke(owner: "smart" | "away") {
+    if (!capture) return;
+    capture[owner] = false;
+    if (!capture.smart && !capture.away) capture = undefined;
+  }
+
   function resetPrefix() {
-    capture = false;
-    pending = undefined;
+    capture = undefined;
     recap.reset();
   }
 
-  function cancelPrediction(reason = "后台预测已取消") {
-    if (!prediction) return;
-    const previous = prediction;
-    prediction = undefined;
-    status = reason;
-    previous.abort();
+  function configure(prefs: Preferences) {
+    mode = prefs.mode;
+    modelSpec = prefs.model;
+    shareCache = prefs.cache;
+    recap.setMode(prefs.recap);
+    cacheId = randomUUID();
+    status = "等待下一轮回复";
+  }
+
+  function settings(): Preferences {
+    return { mode, model: modelSpec, cache: shareCache, recap: recap.mode };
   }
 
   function clear() {
-    cancelPrediction();
+    jobs.cancel();
     editor?.cancel();
     if (turn) {
       turn.complete = false;
@@ -690,6 +923,8 @@ export default function nextPrompt(pi: ExtensionAPI) {
 
   function invalidate() {
     clear();
+    revoke("smart");
+    recap.reset();
     // Still strip any inline marker already requested from the current answer.
     if (turn) turn.cancelled = true;
   }
@@ -700,14 +935,21 @@ export default function nextPrompt(pi: ExtensionAPI) {
       ctx.ui.notify("检测到其他自定义编辑器，已跳过下一句预测。", "warning");
       return;
     }
-    if (!isMode(initial)) ctx.ui.notify("PI_NEXT_PROMPT_MODE 无效，预测已关闭。", "warning");
+    try {
+      persisted = readPreferences(prefsPath);
+    } catch {
+      persisted = undefined;
+      ctx.ui.notify("未能读取 pi-next-prompt.json，使用环境变量和默认值。", "warning");
+    }
+    configure(startup(ctx, persisted));
     availableModels = () => ctx.modelRegistry.getAvailable().map(m => `${m.provider}/${m.id}`);
     editorFactory = (tui, theme, keys) => {
       editor = new NextPromptEditor(tui, theme, keys, { embedWorkingStatus: true });
       editor.dim = text => ctx.ui.theme.fg("dim", text);
-      editor.onActivity = () => {
-        cancelPrediction();
-        recap.activity();
+      editor.onActivity = readingRecap => {
+        const keep = readingRecap && jobs.fetchingRecap;
+        if (!keep) jobs.cancel();
+        recap.activity(keep);
       };
       recap.connect(ctx, tui);
       return editor;
@@ -718,16 +960,16 @@ export default function nextPrompt(pi: ExtensionAPI) {
   pi.on("agent_start", clear);
   pi.on("before_provider_request", ({ payload }, ctx) => {
     if (!capture) return;
-    pending = undefined;
+    capture.pending = undefined;
     try {
-      pending = mainPrefix(payload, ctx);
+      capture.pending = mainPrefix(payload, ctx);
     } catch {
       // An unfamiliar or non-serializable provider payload must never break the main request.
     }
   });
   pi.on("thinking_level_select", () => {
     resetPrefix();
-    cancelPrediction();
+    jobs.cancel();
   });
   pi.on("model_select", () => {
     resetPrefix();
@@ -737,9 +979,8 @@ export default function nextPrompt(pi: ExtensionAPI) {
   pi.on("session_tree", () => { resetPrefix(); invalidate(); });
   pi.on("session_compact", () => { resetPrefix(); clear(); });
   pi.on("session_shutdown", () => {
-    capture = false;
-    pending = undefined;
-    shareCache = process.env.PI_NEXT_PROMPT_CACHE === "1";
+    capture = undefined;
+    jobs.reset();
     recap.shutdown();
     clear();
     turn = undefined;
@@ -747,125 +988,116 @@ export default function nextPrompt(pi: ExtensionAPI) {
     editorFactory = undefined;
     availableModels = undefined;
     cacheId = randomUUID();
-    requests = 0;
-    usage = "";
+    persisted = undefined;
     status = "等待下一轮回复";
   });
 
-  function blocked(ctx: ExtensionContext) {
+  function blocked(ctx: ExtensionContext, readingRecap = false) {
     if (!ctx.isIdle() || ctx.hasPendingMessages()) return "会话繁忙或有排队消息";
     if (ctx.ui.getEditorComponent() !== editorFactory) return "编辑器已被其他扩展接管";
+    if (readingRecap && editor?.focused && typingRecap(editor.getText())) return;
     if (!editor?.available()) return "输入框已占用或未聚焦";
   }
 
-  // An isolated, cancellable request. Never await this inside the session's
-  // agent_settled hook, or Pi would wait for us before accepting new work.
-  async function predict(ctx: ExtensionContext, snapshot?: CompletedPrefix) {
-    const controller = new AbortController();
-    const { signal } = controller;
-    prediction = controller;
-    status = "后台预测中";
+  // Pi must remain responsive during prediction. Only manual commands await jobs.
+  function predict(ctx: ExtensionContext, snapshot?: CompletedPrefix) {
     const instant = recap.beginPrediction();
-    const timeout = setTimeout(() => {
-      if (prediction === controller) cancelPrediction("上轮后台预测超时");
-    }, timeoutMs);
-    signal.addEventListener("abort", () => clearTimeout(timeout), { once: true });
-    try {
-      const session = ctx.sessionManager.getSessionId();
-      const leaf = ctx.sessionManager.getLeafId();
-      const source = ctx.model;
-      const current = () => {
-        if (signal.aborted || prediction !== controller) return false;
-        const reason = blocked(ctx);
-        if (reason || ctx.sessionManager.getSessionId() !== session || ctx.sessionManager.getLeafId() !== leaf ||
-            !sameModel(ctx.model, source)) {
-          cancelPrediction(reason ?? "对话已变化，已丢弃预测");
-          return false;
-        }
-        return true;
-      };
-
-      // Give immediate typing and queued work a chance to prevent a billable request.
-      await timers.setTimeout(180, undefined, { signal });
-      if (!current()) return;
+    status = "后台预测中";
+    return jobs.run(ctx, instant ? "instant" : "smart", () => {
       const model = predictionModel(ctx, modelSpec);
-      if (!model) {
-        status = "找不到预测模型，请检查 /predict model 或用 /predict model current";
-        return;
-      }
+      if (!model) return "找不到预测模型，请检查 /predict model 或用 /predict model current";
       const pairs = recentExchanges(ctx.sessionManager);
       const last = pairs.at(-1);
-      if (!last) {
-        status = "无可用的最近问答或含敏感内容";
-        return;
-      }
-
-      requests++;
-      const prefix = canShare() ? usable(snapshot, ctx) : undefined;
-      usage = prefix ? " · 主会话前缀" : " · 最近问答";
-      const maxTokens = instant ? 512 : 192;
+      if (!last) return "无可用的最近问答或含敏感内容";
       const prompt = guidance(last.user, instant);
-      const instruction = prompt +
-        "\n\nPredict the human's next message after your last reply. Do not call tools. Output only JSON.";
-      const result = await ctx.modelRegistry.streamSimple(model, predictionContext(pairs, prompt), {
-        signal, timeoutMs, maxRetries: 0, maxTokens,
-        disableContinuation: true,
-        ...(prefix ? forkOptions(prefix, instruction, maxTokens)
-          : { cacheRetention: "short" as const, sessionId: cacheId }),
-      }).result();
-      if (!current()) return;
-      if (result.usage?.totalTokens) {
-        usage += ` · 上次 ${result.usage.totalTokens} tokens，缓存读取 ${result.usage.cacheRead || 0}`;
+      return {
+        model, cacheId, prefix: canShare() ? usable(snapshot, ctx) : undefined,
+        context: predictionContext(pairs, prompt),
+        instruction: prompt + "\n\nPredict the human's next message after your last reply. Do not call tools. Output only JSON.",
+        accept(raw, read) {
+          const { prediction: draft, summary } = parseSmart(raw, instant);
+          if (instant) recap.showInstant(ctx, summary, read, model);
+          if (blocked(ctx)) {
+            status = "输入框已占用，已跳过建议";
+            return;
+          }
+          const suggestion = readSmart(draft);
+          if (suggestion.text && (suggestion.text === last.user || suggestion.text === last.assistant)) {
+            status = "上轮建议重复了问答";
+            return;
+          }
+          status = suggestion.status;
+          if (suggestion.text) editor?.show(suggestion.text);
+        },
+      };
+    }, reason => { status = reason; });
+  }
+
+  function showStatus(ctx: ExtensionContext) {
+    const model = predictionModel(ctx, modelSpec);
+    const target = model ? `${model.provider}/${model.id}（${modelSpec === "current" ? "跟随当前" : "已指定"}）` : "模型不可用";
+    const start = mode === "off" ? "本次会话已关闭下一句预测" : "下一句预测已开启";
+    const label = mode === "inline" ? "随回复生成 · inline" : mode === "strong" ? "增强模式 · strong" : mode;
+    const sharing = !shareCache ? "关闭" : modelSpec !== "current" ? "开启，指定模型仅用最近问答" :
+      !canShare() ? "开启，Smart 已暂停" : ctx.model?.api !== "anthropic-messages" ?
+        "开启，当前接口不支持" : "开启，符合条件时复用";
+    const saved = !persisted ? "未保存" : JSON.stringify(settings()) === JSON.stringify(persisted)
+      ? "已保存" : "与已保存的配置不同";
+    ctx.ui.notify([
+      `${start} · ${label} · Smart 模型 ${target} · ${jobs.stats()}${mode === "smart" ? " · " : "\n"}${status}`,
+      `${recap.description()} · Smart 前缀复用${sharing}`,
+      `请求超时 ${timeoutMs} ms · 配置${saved}`,
+    ].join("\n"), "info");
+  }
+
+  function preferencesCommand(ctx: ExtensionContext, save: boolean) {
+    try {
+      if (save) {
+        if (!validModelSpec(modelSpec) || (modelSpec !== "current" && !predictionModel(ctx, modelSpec))) {
+          return ctx.ui.notify("预测模型不可用，未保存。用 /predict model current 恢复。", "warning");
+        }
+        const prefs = settings();
+        writePreferences(prefsPath, prefs);
+        persisted = prefs;
+        ctx.ui.notify("配置已保存 · 适用于此 Pi 用户目录下的所有项目，启动时环境变量优先。", "info");
+      } else {
+        rmSync(prefsPath, { force: true });
+        persisted = undefined;
+        invalidate();
+        configure(startup(ctx));
+        ctx.ui.notify("配置已重置 · 已恢复环境变量和内置默认值。", "info");
       }
-      if (result.stopReason !== "stop" || result.content.some(b => b.type === "toolCall")) {
-        status = result.stopReason === "length" ? "上轮后台预测被截断" : "上轮后台预测失败，请检查模型或凭据";
-        return;
-      }
-      const raw = result.content.map(b => b.type === "text" ? b.text : "").join("");
-      const { prediction: draft, summary } = parseSmart(raw, instant);
-      if (instant) recap.showInstant(ctx, summary, result.usage?.cacheRead ?? 0);
-      const suggestion = readSmart(draft);
-      if (suggestion.text && (suggestion.text === last.user || suggestion.text === last.assistant)) {
-        status = "上轮建议重复了问答";
-        return;
-      }
-      status = suggestion.status;
-      if (suggestion.text) editor?.show(suggestion.text);
     } catch {
-      // Provider errors can contain auth headers or transcript text. Never echo them.
-      if (!signal.aborted) status = "上轮后台预测失败，请检查模型或凭据";
-    } finally {
-      clearTimeout(timeout);
-      if (prediction === controller) prediction = undefined;
+      ctx.ui.notify("未能" + (save ? "保存" : "重置") + "配置，请检查 Pi 用户目录权限。", "warning");
     }
   }
 
   pi.registerCommand("predict", {
-    description: "下一句预测  /predict [smart|inline|strong|off|on|test|cache [on|off]|model <provider/id|current>]",
+    description: "下一句预测  /predict [smart|inline|strong|off|on|test|save|reset|cache [on|off]|model <provider/id|current>]",
     getArgumentCompletions: prefix => {
       const options = prefix.startsWith("model ")
         ? ["current", ...(availableModels?.() ?? [])].map(id => "model " + id)
-        : ["smart", "inline", "strong", "off", "on", "test", "model", "cache on", "cache off"];
+        : ["smart", "inline", "strong", "off", "on", "test", "save", "reset", "model", "cache", "cache on", "cache off"];
       if (options.includes(prefix)) return null;
       return options.filter(value => value.startsWith(prefix)).map(value => ({ value, label: value }));
     },
     handler: async (args, ctx) => {
       const arg = args.trim();
       if (!editor) return ctx.ui.notify("预测需要 Pi 终端的默认编辑器。", "warning");
+      if (arg === "save" || arg === "reset") return preferencesCommand(ctx, arg === "save");
       if (arg === "cache" || arg === "cache on" || arg === "cache off") {
         if (arg !== "cache") {
           invalidate();
           shareCache = arg === "cache on";
-          usage = "";
           status = "等待下一轮回复";
         }
         const detail = shareCache ? "已开启 · 仅 smart 跟随当前模型时尝试，可能重发主会话并产生费用" : "已关闭 · 仅使用最近问答";
-        return ctx.ui.notify("主会话缓存复用" + detail, "info");
+        return ctx.ui.notify("Smart 主会话缓存复用" + detail, "info");
       }
       if (arg === "test") {
         if (mode === "off") return ctx.ui.notify("请先用 /predict on 开启预测。", "warning");
         if (turn || blocked(ctx)) return ctx.ui.notify("请等回复结束，清空输入框后重试。", "warning");
-        cancelPrediction();
+        jobs.cancel();
         editor.show("本地预览，按 Tab 或 → 填入，按 Esc 取消。");
         return;
       }
@@ -874,7 +1106,6 @@ export default function nextPrompt(pi: ExtensionAPI) {
           invalidate();
           modelSpec = arg.slice(6).trim();
           cacheId = randomUUID();
-          usage = "";
           status = "等待下一轮回复";
         }
         const model = predictionModel(ctx, modelSpec);
@@ -886,20 +1117,13 @@ export default function nextPrompt(pi: ExtensionAPI) {
       if (arg) {
         const next = arg === "on" ? "smart" : arg;
         if (!isMode(next)) {
-          return ctx.ui.notify("用法  /predict [smart|inline|strong|off|on|test|cache [on|off]|model <provider/id|current>]", "warning");
+          return ctx.ui.notify("用法  /predict [smart|inline|strong|off|on|test|save|reset|cache [on|off]|model <provider/id|current>]", "warning");
         }
         invalidate();
         mode = next;
         status = "等待下一轮回复";
       }
-      if (mode === "off") return ctx.ui.notify("本次会话已关闭下一句预测。", "info");
-      let label = mode === "strong" ? "增强模式 · strong" : "随回复生成 · inline";
-      if (mode === "smart") {
-        const model = predictionModel(ctx, modelSpec);
-        const target = model ? `${model.provider}/${model.id}` : "模型不可用";
-        label = `smart · ${target} · 额外请求 ${requests} 次${usage}`;
-      }
-      ctx.ui.notify(`下一句预测已开启 · ${label} · ${status}`, "info");
+      showStatus(ctx);
     },
   });
 
@@ -907,8 +1131,10 @@ export default function nextPrompt(pi: ExtensionAPI) {
     clear();
     turn = undefined;
     resetPrefix();
-    capture = (recap.mode === "on" || canShare()) && !!editor && ctx.mode === "tui" &&
-      ctx.ui.getEditorComponent() === editorFactory && event.messageType === "user" && !SENSITIVE.test(event.prompt);
+    const smart = canShare();
+    const away = recap.mode === "away";
+    if ((smart || away) && editor && ctx.mode === "tui" && ctx.ui.getEditorComponent() === editorFactory &&
+        event.messageType === "user" && !SENSITIVE.test(event.prompt)) capture = { smart, away };
     if (mode === "off" || !editor || event.messageType !== "user" || ctx.ui.getEditorComponent() !== editorFactory ||
         SENSITIVE.test(event.prompt) ||
         (mode !== "smart" && HEADER.test(event.prompt))) {
@@ -999,10 +1225,10 @@ export default function nextPrompt(pi: ExtensionAPI) {
 
   // Tools and retries can produce many assistant messages in a single run.
   pi.on("agent_settled", (event, ctx) => {
-    const prefix = capture && !event.aborted && !blocked(ctx) ? completePrefix(pending, ctx) : undefined;
-    if (capture && !event.aborted) recap.settled(ctx, prefix);
-    capture = false;
-    pending = undefined;
+    const captured = capture;
+    capture = undefined;
+    const prefix = captured && !event.aborted && !blocked(ctx) ? completePrefix(captured.pending, ctx) : undefined;
+    if (captured?.away && !event.aborted) recap.settled(ctx, prefix);
     const finished = turn;
     turn = undefined;
     if (!finished || finished.cancelled || !editor) return;
@@ -1013,7 +1239,7 @@ export default function nextPrompt(pi: ExtensionAPI) {
     if (!finished.complete) return;
     const reason = blocked(ctx);
     if (reason) status = reason;
-    else if (finished.mode === "smart") void predict(ctx, prefix);
+    else if (finished.mode === "smart") void predict(ctx, captured?.smart ? prefix : undefined);
     else if (finished.text) editor.show(finished.text);
   });
 }

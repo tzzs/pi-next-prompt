@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after } from "node:test";
 import { getKeybindings } from "@earendil-works/pi-tui";
 import install from "../pi-next-prompt.ts";
+
+// Never read or overwrite preferences from a developer's real Pi profile.
+const testDir = mkdtempSync(join(tmpdir(), "pi-next-prompt-"));
+process.env.PI_CODING_AGENT_DIR = testDir;
+after(() => rmSync(testDir, { recursive: true, force: true }));
 
 for (const key of ["PI_NEXT_PROMPT_MODE", "PI_NEXT_PROMPT_MODEL", "PI_NEXT_PROMPT_TIMEOUT_MS", "PI_NEXT_PROMPT_RECAP", "PI_NEXT_PROMPT_CACHE"]) delete process.env[key];
 
@@ -79,6 +88,7 @@ function harness({ mode = "tui", otherEditor = false, preset, modelRegistry, ses
     stream: (text, isStreaming = true) => transform(text, { isStreaming }),
     command: arg => commands.predict.handler(arg, ctx),
     complete: prefix => commands.predict.getArgumentCompletions(prefix),
+    completeRecap: prefix => commands.recap.getArgumentCompletions(prefix),
     visible: (width = 80) => editor.render(width).join("\n").includes("[Tab/→]"),
   };
 }
