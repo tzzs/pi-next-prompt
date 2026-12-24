@@ -280,7 +280,7 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-// Only retain an opt-in, replayable Anthropic input. Leave the original breakpoint
+// Only retain an eligible, replayable Anthropic input. Leave the original breakpoint
 // exactly where Pi put it, before both the final reply and our temporary instruction.
 function mainPrefix(payload: unknown, ctx: ExtensionContext) {
   const model = ctx.model;
@@ -365,6 +365,7 @@ function recapText(raw: string) {
 
 type RecapMode = "off" | "away" | "instant";
 type Preferences = { mode: Mode; model: string; cache: boolean; recap: RecapMode };
+const DEFAULTS: Preferences = { mode: "smart", model: "current", cache: true, recap: "instant" };
 
 function validModelSpec(value: unknown): value is string {
   return typeof value === "string" && (value === "current" ||
@@ -399,15 +400,15 @@ function writePreferences(path: string, prefs: Preferences) {
   }
 }
 
-function startup(ctx: ExtensionContext, prefs?: Preferences): Preferences {
-  const mode = process.env.PI_NEXT_PROMPT_MODE?.trim() || prefs?.mode || "smart";
-  const model = process.env.PI_NEXT_PROMPT_MODEL?.trim() || prefs?.model || "current";
+function startup(ctx: ExtensionContext, prefs = DEFAULTS): Preferences {
+  const mode = process.env.PI_NEXT_PROMPT_MODE?.trim() || prefs.mode;
+  const model = process.env.PI_NEXT_PROMPT_MODEL?.trim() || prefs.model;
   const cache = process.env.PI_NEXT_PROMPT_CACHE;
-  const recap = process.env.PI_NEXT_PROMPT_RECAP ?? prefs?.recap;
+  const recap = process.env.PI_NEXT_PROMPT_RECAP ?? prefs.recap;
   if (!isMode(mode)) ctx.ui.notify("PI_NEXT_PROMPT_MODE 无效，预测已关闭。", "warning");
   return {
     mode: isMode(mode) ? mode : "off", model,
-    cache: cache === undefined ? prefs?.cache ?? false : cache === "1",
+    cache: cache === undefined ? prefs.cache : cache === "1",
     recap: recap === "instant" ? "instant" : recap === "away" || recap === "1" ? "away" : "off",
   };
 }
@@ -565,7 +566,7 @@ function sessionRecap(
   smart: { active: () => boolean; target: (ctx: ExtensionContext) => Model | undefined; status: () => string;
     revokeAway: () => void },
 ) {
-  let mode: RecapMode = "off";
+  let mode = DEFAULTS.recap;
   let status: string | undefined = "等待下一轮回复";
   let ready: CompletedPrefix | undefined;
   let saved: { text: string; location: string; target: string | undefined; instant: boolean } | undefined;
@@ -861,9 +862,9 @@ class NextPromptEditor extends CustomEditor {
 }
 
 export default function nextPrompt(pi: ExtensionAPI) {
-  let mode: Mode = "smart";
-  let modelSpec = "current";
-  let shareCache = false;
+  let mode = DEFAULTS.mode;
+  let modelSpec = DEFAULTS.model;
+  let shareCache = DEFAULTS.cache;
   let capture: { smart: boolean; away: boolean; pending?: Prefix } | undefined;
   const prefsPath = join(getAgentDir(), "pi-next-prompt.json");
   let persisted: Preferences | undefined;
@@ -935,13 +936,20 @@ export default function nextPrompt(pi: ExtensionAPI) {
       ctx.ui.notify("检测到其他自定义编辑器，已跳过下一句预测。", "warning");
       return;
     }
+    let fallback = DEFAULTS;
     try {
       persisted = readPreferences(prefsPath);
     } catch {
+      // An unreadable preference file may contain an explicit opt-out.
       persisted = undefined;
-      ctx.ui.notify("未能读取 pi-next-prompt.json，使用环境变量和默认值。", "warning");
+      fallback = { ...DEFAULTS, cache: false, recap: "off" };
+      ctx.ui.notify("未能读取 pi-next-prompt.json，未由环境变量指定的前缀复用和自动回顾已关闭。", "warning");
     }
-    configure(startup(ctx, persisted));
+    configure(startup(ctx, persisted ?? fallback));
+    if (!persisted && process.env.PI_NEXT_PROMPT_CACHE === undefined && canShare() &&
+        ctx.model?.api === "anthropic-messages") {
+      ctx.ui.notify("Smart 默认尝试复用缓存，可能向当前模型重发完整上下文并产生费用。用 /predict cache off 关闭。", "info");
+    }
     availableModels = () => ctx.modelRegistry.getAvailable().map(m => `${m.provider}/${m.id}`);
     editorFactory = (tui, theme, keys) => {
       editor = new NextPromptEditor(tui, theme, keys, { embedWorkingStatus: true });

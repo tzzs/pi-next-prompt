@@ -54,9 +54,38 @@ const combined = (overrides = {}) => assistant(JSON.stringify({
   reply: "result", user: draft, recap: summary, ...overrides,
 }));
 
-test("instant mode shows a widget and editable suggestion together on the first turn with one request", async t => {
-  const h = setup(t, { preset: "smart" });
-  await h.recap("instant");
+test("defaults share one eligible prefix on the first turn and never give it to an explicit prediction model", async t => {
+  const h = setup(t, { preset: undefined });
+  h.complete({ count: 1 });
+  h.tick(200);
+  await flush();
+  assert.equal(h.calls.length, 1);
+  const [first] = h.calls;
+  const shared = first.options.onPayload({}, model);
+  assert.equal(shared.max_tokens, 512);
+  assert.deepEqual(shared.messages.slice(0, -2), payload.messages);
+  assert.match(shared.messages.at(-1).content, /"recap"/);
+  first.resolve(combined());
+  await flush();
+  assert.ok(h.visible() && h.text().includes(summary));
+  await h.command("model other/small");
+  h.complete();
+  h.tick(200);
+  await flush();
+  assert.equal(h.calls.length, 2);
+  const second = h.calls[1];
+  assert.equal(second.model.provider, "other");
+  assert.equal(second.options.onPayload, undefined);
+  assert.equal(second.context.tools, undefined);
+  assert.match(second.context.systemPrompt, /"recap"/);
+  second.resolve(combined());
+  await flush();
+  assert.ok(h.visible() && h.text().includes(summary));
+});
+
+test("default instant mode shows a widget and editable suggestion when the main reply has no cache", async t => {
+  const h = setup(t, { preset: undefined });
+  await h.recap("status");
   assert.match(h.notifications.at(-1), /即时回顾已开启/);
   h.complete({ count: 1, cached: 0 });
   const original = structuredClone(h.state.branch);
@@ -249,8 +278,9 @@ test("startup instant mode pauses outside Smart and never changes the prediction
   assert.ok(h.visible());
 });
 
-test("smart cache opt-in shares the main input without enabling recap or writing the prediction prompt", async t => {
+test("Smart cache sharing respects a disabled recap and does not cache the prediction prompt", async t => {
   const h = setup(t, { preset: "smart" });
+  await h.recap("off");
   await h.recap("status");
   assert.match(h.notifications.at(-1), /已关闭/);
   await h.command("cache on");
@@ -287,6 +317,7 @@ test("smart cache opt-in shares the main input without enabling recap or writing
 
 test("smart keeps a separate short context for explicit models, non-cacheable inputs and disabled sharing", async t => {
   const h = setup(t, { preset: "smart" });
+  await h.command("cache off");
   await h.recap("on"); // enabling recap alone never opts predictions into the long context
   async function isolated(options = {}) {
     const n = h.calls.length;
@@ -361,7 +392,7 @@ test("a shared prediction never retries or executes a tool, and a disabled cache
   assert.equal(h.calls.length, 2);
 });
 
-test("automatic recap is opt-in, waits for both blur and the three-minute deadline, runs only once", async t => {
+test("away recap is opt-in, waits for both blur and the three-minute deadline, runs only once", async t => {
   const h = setup(t);
   h.complete();
   assert.equal(h.terminal(blur), undefined);

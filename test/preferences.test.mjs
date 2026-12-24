@@ -14,6 +14,41 @@ async function status(h) {
   return h.notifications.at(-1);
 }
 
+test("fresh installs and reset use Smart, current, cache on and instant without overwriting old opt-outs", async () => {
+  const fresh = start();
+  const initial = await status(fresh);
+  assert.match(initial, /smart.*local\/stub.*跟随当前/);
+  assert.match(initial, /instant.*前缀复用开启/);
+  assert.equal(existsSync(path), false);
+
+  const previous = { mode: "smart", model: "current", cache: false, recap: "off" };
+  writeFileSync(path, JSON.stringify(previous), { mode: 0o600 });
+  const upgraded = start();
+  assert.match(await status(upgraded), /自动回顾已关闭.*前缀复用关闭/);
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), previous);
+  await upgraded.command("reset");
+  assert.equal(await status(upgraded), initial);
+  assert.equal(existsSync(path), false);
+});
+
+test("environment opt-outs override both built-in and saved settings", async t => {
+  const h = start();
+  await h.command("save");
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")),
+    { mode: "smart", model: "current", cache: true, recap: "instant" });
+  process.env.PI_NEXT_PROMPT_RECAP = "0";
+  process.env.PI_NEXT_PROMPT_CACHE = "0";
+  t.after(() => {
+    delete process.env.PI_NEXT_PROMPT_RECAP;
+    delete process.env.PI_NEXT_PROMPT_CACHE;
+  });
+  const overridden = start();
+  assert.match(await status(overridden), /自动回顾已关闭.*前缀复用关闭/);
+  await overridden.command("reset");
+  assert.match(await status(overridden), /自动回顾已关闭.*前缀复用关闭/);
+  assert.equal(existsSync(path), false);
+});
+
 test("save and reset round-trip only explicit preferences, with environment precedence", async t => {
   const h = start();
   assert.ok(h.complete("sa").some(x => x.value === "save"));
